@@ -168,6 +168,29 @@ priv fn cmd_fbcheck(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks
 }
 
 
+
+/// vadcheck VAD.onnx FILE.wav REF.bin: speech probability per chunk against tinyasr's (f32 each).
+priv fn cmd_vadcheck(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, WavError, VadError } {
+    let v = Vad.load(std.sys.Fs.read(a[1])?)?
+    let x = read_wav(std.sys.Fs.read(a[2])?)?
+    let r = read_f32s(std.sys.Fs.read(a[3])?)
+    let t0 = std.perf.now_ns()
+    let p = v.probs(x)
+    let dt = std.perf.now_ns() - t0
+    let mx: f32 = 0.0
+    let same: u64 = 0
+    let flips: u64 = 0
+    let n = std.num.min(p.len(), r.len())
+    for i in 0u64..n {
+        let d = std.f32.abs(p[i] - r[i])
+        if d > mx { mx = d }
+        if p[i].to_bits() == r[i].to_bits() { same += 1 }
+        if (p[i] > 0.5) != (r[i] > 0.5) || (p[i] > 0.35) != (r[i] > 0.35) { flips += 1 }
+    }
+    std.sys.Stdio.write_out("vad: ${p.len()} chunks (ref ${r.len()}), bit-identical $same, max abs diff $mx, threshold flips $flips, ${ms(dt)} ms\n")?
+    if p.len() == r.len() && flips == 0 { 0 } else { 1 }
+}
+
 priv fn keep_all(name: str) -> bool {
     name.starts_with("encoder") || name.starts_with("lang_embed") || name.starts_with("decoder") || name.starts_with("joiner")
 }
@@ -326,7 +349,7 @@ priv fn usage() -> u8 needs { std.sys.Stdio } {
     2
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, TzfError, GpuError, WavError } {
+pub fn main() -> u8 fails { std.sys.IoError, TzfError, GpuError, WavError, VadError } {
     provide { std.sys.Host } {
         provide { GpuSys } {
             let a = std.os.args()
@@ -337,6 +360,7 @@ pub fn main() -> u8 fails { std.sys.IoError, TzfError, GpuError, WavError } {
                 "check2" => cmd_check2(a)?
                 "transcribe" => provide { std.tasks.PoolTasks } { run_transcribe(a) }
                 "fbcheck" => provide { std.tasks.PoolTasks } { cmd_fbcheck(a)? }
+                "vadcheck" => provide { std.tasks.PoolTasks } { cmd_vadcheck(a)? }
                 _ => usage()
             }
         }

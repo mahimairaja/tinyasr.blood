@@ -1,0 +1,370 @@
+/// Silero VAD v5 / v6 (the 16 kHz branch of silero_vad.onnx), as tinyasr runs it (src/vad.rs): speech
+/// probability per 512-sample chunk. STFT as a convolution (256-sample window, hop 128), magnitude, 4
+/// convolutions (k = 3) with ReLU, an LSTM cell of 128, ReLU, linear, sigmoid. The model sees 64 samples of
+/// the previous chunk before each chunk. Every matrix product is a chain of fused multiply-adds from the bias
+/// in input order, as tinyasr's NEON kernel does, so the probabilities come out the same.
+/// The weights are read from the ONNX file with just enough of the protobuf format (src/onnx.rs).
+namespace ta
+
+pub const VAD_CHUNK: u64 = 512
+priv const VCTX: u64 = 64
+priv const VH: u64 = 128
+
+pub struct VadError { pub message: str }
+
+// ---- protobuf: the fields of one message
+
+priv fn pb_varint(b: [u8], mut p: u64) -> u64 fails { VadError } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        if p >= b.len() { fail VadError { message: "silero_vad.onnx: truncated" } }
+        let c = b[p].to_u64()
+        p += 1
+        v = v | ((c & 127) << shift)
+        if (c & 128) == 0 { return v }
+        shift += 7
+    }
+    fail VadError { message: "silero_vad.onnx: bad varint" }
+}
+
+/// One field at `p`: its number, wire type, and (for type 2) the byte range of its value, or (type 0) the
+/// value in `lo`. `p` moves past it.
+priv struct PbField { num: u64, wire: u64, lo: u64, hi: u64 }
+
+priv fn pb_next(b: [u8], end: u64, mut p: u64) -> PbField fails { VadError } {
+    let key = pb_varint(b, mut p)?
+    let wire = key & 7
+    let num = key >> 3
+    if wire == 0 {
+        let v = pb_varint(b, mut p)?
+        return PbField { num: num, wire: 0, lo: v, hi: 0 }
+    }
+    if wire == 1 {
+        p += 8
+        if p > end { fail VadError { message: "silero_vad.onnx: truncated" } }
+        return PbField { num: num, wire: 1, lo: 0, hi: 0 }
+    }
+    if wire == 2 {
+        let n = pb_varint(b, mut p)?
+        if p + n > end { fail VadError { message: "silero_vad.onnx: truncated" } }
+        let lo = p
+        p += n
+        return PbField { num: num, wire: 2, lo: lo, hi: p }
+    }
+    if wire == 5 {
+        let lo = p
+        p += 4
+        if p > end { fail VadError { message: "silero_vad.onnx: truncated" } }
+        return PbField { num: num, wire: 5, lo: lo, hi: p }
+    }
+    fail VadError { message: "silero_vad.onnx: unsupported field type" }
+}
+
+priv fn pb_str(b: [u8], f: PbField) -> str {
+    std.text.from_utf8_slice(b[f.lo..f.hi]) catch { std.Malformed { .. } => "" }
+}
+
+/// TensorProto (dims 1, data_type 2, float_data 4, name 8, raw_data 9): float tensors only (the weights).
+priv fn pb_tensor(b: [u8], lo: u64, hi: u64, mut out: Map<str, Vec<f32>>) fails { VadError } {
+    let p = lo
+    let name = ""
+    let ty: u64 = 0
+    let raw_lo: u64 = 0
+    let raw_hi: u64 = 0
+    let floats: Vec<f32> = []
+    while p < hi {
+        let f = pb_next(b, hi, mut p)?
+        if f.num == 2 && f.wire == 0 { ty = f.lo }
+        else if f.num == 8 && f.wire == 2 { name = pb_str(b, f) }
+        else if f.num == 9 && f.wire == 2 { raw_lo = f.lo; raw_hi = f.hi }
+        else if f.num == 4 && f.wire == 2 {
+            let q = f.lo
+            while q + 4 <= f.hi { floats.push(std.f32.from_bits(std.bytes.load_u32_le(b, q))); q += 4 }
+        } else if f.num == 4 && f.wire == 5 { floats.push(std.f32.from_bits(std.bytes.load_u32_le(b, f.lo))) }
+    }
+    if ty != 1 { return }
+    if raw_hi > raw_lo {
+        let v: Vec<f32> = Vec.with_capacity((raw_hi - raw_lo) / 4)
+        let q = raw_lo
+        while q + 4 <= raw_hi { v.push(std.f32.from_bits(std.bytes.load_u32_le(b, q))); q += 4 }
+        out.insert(name, v)
+    } else {
+        out.insert(name, floats)
+    }
+}
+
+/// GraphProto: nodes 1 (Constant values, subgraphs of If), initializers 5.
+priv fn pb_graph(b: [u8], lo: u64, hi: u64, depth: u64, mut out: Map<str, Vec<f32>>) fails { VadError } {
+    if depth > 8 { fail VadError { message: "silero_vad.onnx: subgraphs nested too deep" } }
+    let p = lo
+    while p < hi {
+        let f = pb_next(b, hi, mut p)?
+        if f.wire != 2 { continue }
+        if f.num == 5 { pb_tensor(b, f.lo, f.hi, mut out)? }
+        else if f.num == 1 { pb_node(b, f.lo, f.hi, depth, mut out)? }
+    }
+}
+
+/// NodeProto (output 2, op_type 4, attribute 5 with t 5 and g 6).
+priv fn pb_node(b: [u8], lo: u64, hi: u64, depth: u64, mut out: Map<str, Vec<f32>>) fails { VadError } {
+    let p = lo
+    let op = ""
+    let output = ""
+    let has_out = false
+    let consts: Map<str, Vec<f32>> = Map.new()
+    while p < hi {
+        let f = pb_next(b, hi, mut p)?
+        if f.wire != 2 { continue }
+        if f.num == 2 && !has_out { output = pb_str(b, f); has_out = true }
+        else if f.num == 4 { op = pb_str(b, f) }
+        else if f.num == 5 {
+            let q = f.lo
+            while q < f.hi {
+                let a = pb_next(b, f.hi, mut q)?
+                if a.wire != 2 { continue }
+                if a.num == 5 { pb_tensor(b, a.lo, a.hi, mut consts)? }
+                else if a.num == 6 { pb_graph(b, a.lo, a.hi, depth + 1, mut out)? }
+            }
+        }
+    }
+    if op == "Constant" && has_out {
+        for (_k, v) in consts.entries() { out.insert(output.clone(), v.clone()) }
+    }
+}
+
+/// Every float tensor of the file (initializers and Constant nodes, subgraphs included), by name.
+priv fn onnx_tensors(b: [u8]) -> Map<str, Vec<f32>> fails { VadError } {
+    let out: Map<str, Vec<f32>> = Map.new()
+    let p: u64 = 0
+    let found = false
+    while p < b.len() {
+        let f = pb_next(b, b.len(), mut p)?
+        if f.num == 7 && f.wire == 2 { pb_graph(b, f.lo, f.hi, 0, mut out)?; found = true }
+    }
+    if !found { fail VadError { message: "silero_vad.onnx: not an ONNX model" } }
+    out
+}
+
+// ---- the network
+
+/// Weights of n outputs x k inputs packed for 4-wide fused multiply-adds: panels of 4 outputs, k-major inside a
+/// panel (lane l of step p holds w[4 panel + l][p]), zero-padded. Each lane is still one output's chain of
+/// multiply-adds in input order, so the results are the same as one output at a time.
+priv struct P4 { d: Vec<f32>, n: u64, k: u64 }
+
+priv fn pack4(w: [f32], n: u64, k: u64) -> P4 {
+    let np = (n + 3) / 4
+    let d: Vec<f32> = Vec.with_capacity(np * k * 4)
+    for pn in 0u64..np {
+        for p in 0u64..k {
+            for l in 0u64..4 {
+                let j = pn * 4 + l
+                d.push(if j < n { w[j * k + p] } else { 0.0 })
+            }
+        }
+    }
+    P4 { d: d, n: n, k: k }
+}
+
+/// out[o0 + j] = bias[j] (or 0) + sum over p of a[a0 + p] * w[j][p], for every output j, appended to `out`.
+priv fn mv4(w: P4, bias: [f32], a: [f32], a0: u64, mut out: Vec<f32>) {
+    let k = w.k
+    let np = (w.n + 3) / 4
+    let pn: u64 = 0
+    while pn < np {
+        // two panels at a time for more multiply-adds in flight
+        let two = pn + 1 < np
+        let base0 = pn * k * 4
+        let base1 = (pn + 1) * k * 4
+        let b0: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        let b1: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        if bias.len() > 0 {
+            for l in 0u64..4 {
+                let j0 = pn * 4 + l
+                let j1 = (pn + 1) * 4 + l
+                if j0 < w.n { b0[l] = bias[j0] }
+                if j1 < w.n { b1[l] = bias[j1] }
+            }
+        }
+        let acc0 = std.simd.f32x4.from_array(b0)
+        let acc1 = std.simd.f32x4.from_array(b1)
+        if two {
+            for p in 0u64..k {
+                let x = std.simd.f32x4.splat(a[a0 + p])
+                acc0 = std.simd.f32x4.fma(x, std.simd.f32x4.load_slice(w.d, base0 + p * 4), acc0)
+                acc1 = std.simd.f32x4.fma(x, std.simd.f32x4.load_slice(w.d, base1 + p * 4), acc1)
+            }
+        } else {
+            for p in 0u64..k {
+                let x = std.simd.f32x4.splat(a[a0 + p])
+                acc0 = std.simd.f32x4.fma(x, std.simd.f32x4.load_slice(w.d, base0 + p * 4), acc0)
+            }
+        }
+        let r0 = std.simd.f32x4.to_array(acc0)
+        for l in 0u64..4 { if pn * 4 + l < w.n { out.push(r0[l]) } }
+        if two {
+            let r1 = std.simd.f32x4.to_array(acc1)
+            for l in 0u64..4 { if (pn + 1) * 4 + l < w.n { out.push(r1[l]) } }
+        }
+        pn += if two { 2 } else { 1 }
+    }
+}
+
+/// A k = 3, pad = 1 convolution: weights [out][in][tap] as in the file (the order the products are taken in).
+priv struct VConv { w: P4, b: Vec<f32>, cin: u64, cout: u64, stride: u64 }
+
+pub struct Vad {
+    basis: P4       // 258 x 256: rows 0..129 real, 129..258 imaginary
+    convs: Vec<VConv>
+    w_ih: P4        // 512 x 128
+    w_hh: P4
+    b: Vec<f32>     // b_ih + b_hh
+    out_w: Vec<f32>
+    out_b: f32
+}
+
+/// The running state of one audio stream.
+pub struct VadState { pub h: Vec<f32>, pub c: Vec<f32>, pub ctx: Vec<f32> }
+
+pub fn VadState.new() -> VadState {
+    let h: Vec<f32> = []
+    let c: Vec<f32> = []
+    let x: Vec<f32> = []
+    for _i in 0u64..VH { h.push(0.0); c.push(0.0) }
+    for _i in 0u64..VCTX { x.push(0.0) }
+    VadState { h: h, c: c, ctx: x }
+}
+
+priv fn vw(t: Map<str, Vec<f32>>, pfx: str, name: str, n: u64) -> Vec<f32> fails { VadError } {
+    let .Some(v) = t.lookup("$pfx$name") else {
+        fail VadError { message: "silero_vad.onnx: weights not found (Silero VAD v5 or v6 expected)" }
+    }
+    if v.len() != n { fail VadError { message: "silero_vad.onnx: a weight has an unexpected size" } }
+    v.clone()
+}
+
+pub fn Vad.load(b: [u8]) -> Vad fails { VadError } {
+    let t = onnx_tensors(b)?
+    let pfx = if t.lookup("16k/stft.forward_basis_buffer").is_some() { "16k/" } else { "If_0_then_branch__Inline_0__" }
+    let basis = vw(t, pfx, "stft.forward_basis_buffer", 258 * 256)?
+    let convs: Vec<VConv> = []
+    let shapes: Vec<Vec<u64>> = [[129, 128, 1], [128, 64, 2], [64, 64, 2], [64, 128, 1]]
+    for i in 0u64..4 {
+        let s = shapes[i].clone()
+        let w = vw(t, pfx, "encoder.$i.reparam_conv.weight", s[1] * s[0] * 3)?
+        let bb = vw(t, pfx, "encoder.$i.reparam_conv.bias", s[1])?
+        convs.push(VConv { w: pack4(w, s[1], s[0] * 3), b: bb, cin: s[0], cout: s[1], stride: s[2] })
+    }
+    let bi = vw(t, pfx, "decoder.rnn.bias_ih", 4 * VH)?
+    let bh = vw(t, pfx, "decoder.rnn.bias_hh", 4 * VH)?
+    let bsum: Vec<f32> = []
+    for i in 0u64..4 * VH { bsum.push(bi[i] + bh[i]) }
+    Vad {
+        basis: pack4(basis, 258, 256),
+        convs: convs,
+        w_ih: pack4(vw(t, pfx, "decoder.rnn.weight_ih", 4 * VH * VH)?, 4 * VH, VH),
+        w_hh: pack4(vw(t, pfx, "decoder.rnn.weight_hh", 4 * VH * VH)?, 4 * VH, VH),
+        b: bsum,
+        out_w: vw(t, pfx, "decoder.decoder.2.weight", VH)?,
+        out_b: vw(t, pfx, "decoder.decoder.2.bias", 1)?[0],
+    }
+}
+
+/// tinyasr's exp (kernels.rs): 2^i * a degree-5 polynomial in the fraction.
+pub fn ta_exp(x: f32) -> f32 {
+    let t0 = x * 1.442695
+    let t = if t0 < -126.0 { -126.0 } else if t0 > 126.0 { 126.0 } else { t0 }
+    let i = std.f32.floor(t)
+    let f = t - i
+    let p = 1.0 + f * (0.6931472 + f * (0.2402265 + f * (0.05550411 + f * (0.009618129 + f * 0.001333355))))
+    std.f32.from_bits(((i + 127.0 + 8388608.0).to_bits() - 1258291200u32) << 23) * p
+}
+pub fn ta_sigmoid(x: f32) -> f32 { 1.0 / (1.0 + ta_exp(-x)) }
+pub fn ta_tanh(x: f32) -> f32 { 1.0 - 2.0 / (ta_exp(2.0 * x) + 1.0) }
+
+/// The part of chunk `at` that needs no state: input gates w_ih h + b of the LSTM (512 values), from the
+/// chunk and the 64 samples before it (zeros before the start of the audio).
+pub fn Vad.front(v: Vad, x: [f32], at: u64) -> Vec<f32> {
+    let n = VCTX + VAD_CHUNK
+    let a: Vec<f32> = Vec.with_capacity(n + 64)
+    for i in 0u64..VCTX { a.push(if at >= VCTX - i { x[at + i - VCTX] } else { 0.0 }) }
+    for i in 0u64..VAD_CHUNK { a.push(x[at + i]) }
+    for i in 0u64..64 { a.push(a[n - 2 - i]) }
+    // STFT magnitudes: frames x 129 (time-major)
+    let t = (a.len() - 256) / 128 + 1
+    let h: Vec<f32> = Vec.with_capacity(t * 129)
+    let none: Vec<f32> = []
+    for fi in 0u64..t {
+        let re: Vec<f32> = Vec.with_capacity(258)
+        mv4(v.basis, none, a, fi * 128, mut re)
+        for kk in 0u64..129 { h.push(std.f32.sqrt(re[kk] * re[kk] + re[129 + kk] * re[129 + kk])) }
+    }
+    let frames = t
+    for c in v.convs {
+        let out_t = (frames - 1) / c.stride + 1
+        // im2col rows: [in channel][tap], zeros outside
+        let col: Vec<f32> = Vec.with_capacity(c.cin * 3)
+        for _i in 0u64..c.cin * 3 { col.push(0.0) }
+        let nh: Vec<f32> = Vec.with_capacity(out_t * c.cout)
+        for tt in 0u64..out_t {
+            for i in 0u64..c.cin {
+                for jj in 0u64..3 {
+                    let src = (tt * c.stride + jj).to_i64() - 1
+                    col[i * 3 + jj] = if src < 0 || src >= frames.to_i64() { 0.0 } else { h[src.to_u64() * c.cin + i] }
+                }
+            }
+            let o0 = nh.len()
+            mv4(c.w, c.b, col, 0, mut nh)
+            for o in o0..nh.len() { if nh[o] < 0.0 { nh[o] = 0.0 } }
+        }
+        h = nh
+        frames = out_t
+    }
+    let gi: Vec<f32> = Vec.with_capacity(4 * VH)
+    mv4(v.w_ih, v.b, h, 0, mut gi)
+    gi
+}
+
+/// The LSTM step and output for one chunk, from its input gates: the speech probability.
+pub fn Vad.back(v: Vad, mut st: VadState, gi: [f32]) -> f32 {
+    let gh: Vec<f32> = Vec.with_capacity(4 * VH)
+    let none: Vec<f32> = []
+    mv4(v.w_hh, none, st.h, 0, mut gh)
+    for j in 0u64..VH {
+        let ig = ta_sigmoid(gi[j] + gh[j])
+        let fg = ta_sigmoid(gi[VH + j] + gh[VH + j])
+        let cg = ta_tanh(gi[2 * VH + j] + gh[2 * VH + j])
+        let og = ta_sigmoid(gi[3 * VH + j] + gh[3 * VH + j])
+        st.c[j] = fg * st.c[j] + ig * cg
+        st.h[j] = og * ta_tanh(st.c[j])
+    }
+    let z: f32 = 0.0
+    for j in 0u64..VH {
+        let hv = if st.h[j] > 0.0 { st.h[j] } else { 0.0 }
+        z += hv * v.out_w[j]
+    }
+    ta_sigmoid(z + v.out_b)
+}
+
+/// Speech probability of every whole 512-sample chunk of `x`, from a fresh state: the stateless part of
+/// all chunks in parallel, then the LSTM in order.
+pub fn Vad.probs(v: Vad, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let nc = x.len() / VAD_CHUNK
+    let blocks: Vec<u64> = []
+    let bs: u64 = 256
+    let b0: u64 = 0
+    while b0 < nc { blocks.push(b0); b0 += bs }
+    let fronts = std.tasks.par_map(blocks, { s =>
+        let e = std.num.min(nc, s + bs)
+        let g: Vec<Vec<f32>> = []
+        for c in s..e { g.push(v.front(x, c * VAD_CHUNK)) }
+        g
+    })
+    let st = VadState.new()
+    let out: Vec<f32> = Vec.with_capacity(nc)
+    for g in fronts {
+        for gi in g { out.push(v.back(mut st, gi)) }
+    }
+    out
+}
