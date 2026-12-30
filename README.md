@@ -136,7 +136,7 @@ language, with the heavy maths in Apple Metal compute kernels.
 - 16 kHz, mono, 16-bit WAV input only.
 - File transcription only, not streaming or live microphone input.
 - Audio is cut into fixed 20 s pieces, so a word that falls on a cut can be split.
-- Clips under about 10 s are slower than TinyASR's Rust engine (see above).
+- Short clips are slower than TinyASR's Rust engine: 0.27 s against 0.10 s for a 7 s clip.
 - The first run after a download takes about 0.3 s longer while macOS compiles
   and caches the Metal shaders.
 - Only English has been tested. The model also covers Spanish, Italian and
