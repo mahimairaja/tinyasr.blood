@@ -21,3 +21,4 @@ void tb_release(uint64_t h) { (void)h; }
 int32_t tb_mic_start(void) { return -1; }
 uint64_t tb_mic_read(uint8_t *d, size_t l) { (void)d; (void)l; return 0; }
 int32_t tb_mic_stop(void) { return 0; }
+uint64_t tb_mic_name(uint8_t *d, size_t l) { (void)d; (void)l; return 0; }

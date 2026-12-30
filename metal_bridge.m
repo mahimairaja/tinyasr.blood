@@ -148,6 +148,8 @@ static volatile sig_atomic_t tb_mic_stopped;
 
 static void tb_mic_sigint(int sig) { (void)sig; tb_mic_stopped = 1; }
 
+static NSString *tb_mic_desc = nil;
+
 int32_t tb_mic_start(void) {
     @autoreleasepool {
         AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
@@ -167,11 +169,19 @@ int32_t tb_mic_start(void) {
         AVAudioFormat *dst = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32 sampleRate:16000 channels:1 interleaved:NO];
         tb_mic_conv = [[AVAudioConverter alloc] initFromFormat:src toFormat:dst];
         if (!tb_mic_conv) return tb_fail("cannot convert the microphone's audio to 16 kHz");
+        tb_mic_conv.downmix = YES; // mix every channel, not just the first
+        AVCaptureDevice *dev = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+        tb_mic_desc = [NSString stringWithFormat:@"%@, %.0f kHz, %u channel%s", dev ? dev.localizedName : @"default input",
+                       src.sampleRate / 1000.0, (unsigned)src.channelCount, src.channelCount == 1 ? "" : "s"];
         tb_mic_buf = [NSMutableData data];
         tb_mic_stopped = 0;
         signal(SIGINT, tb_mic_sigint);
         [in installTapOnBus:0 bufferSize:4096 format:src block:^(AVAudioPCMBuffer *b, AVAudioTime *when) {
             (void)when;
+            if (getenv("TA_MIC_DEBUG")) {
+                static double last = 0; static uint64_t frames = 0; frames += b.frameLength;
+                if (b.format.sampleRate != last) { fprintf(stderr, "[mic] tap buffer %.0f Hz %u ch, %u frames (converter from %.0f Hz)\n", b.format.sampleRate, b.format.channelCount, b.frameLength, src.sampleRate); last = b.format.sampleRate; }
+            }
             AVAudioFrameCount cap = (AVAudioFrameCount)(b.frameLength * 16000.0 / src.sampleRate) + 64;
             AVAudioPCMBuffer *o = [[AVAudioPCMBuffer alloc] initWithPCMFormat:dst frameCapacity:cap];
             __block BOOL given = NO;
@@ -192,6 +202,14 @@ int32_t tb_mic_start(void) {
         if (![tb_mic_engine startAndReturnError:&err]) return tb_fail_ns(err, "cannot start the microphone");
         return 0;
     }
+}
+
+uint64_t tb_mic_name(uint8_t *dst, size_t len) {
+    const char *u = tb_mic_desc ? tb_mic_desc.UTF8String : "";
+    size_t n = strlen(u);
+    if (n > len) n = len;
+    memcpy(dst, u, n);
+    return n;
 }
 
 uint64_t tb_mic_read(uint8_t *dst, size_t len) {

@@ -22,6 +22,7 @@ pub shareable extern service GpuSys {
     priv fn tb_mic_start() -> i32 = "tb_mic_start";
     priv fn tb_mic_read(mut dst: [u8]) -> u64 = "tb_mic_read";
     priv fn tb_mic_stop() -> i32 = "tb_mic_stop";
+    priv fn tb_mic_name(mut dst: [u8]) -> u64 = "tb_mic_name";
 }
 
 pub struct GpuError { pub message: str }
@@ -588,3 +589,10 @@ pub fn mic_read() -> Option<Vec<f32>> needs { GpuSys } {
 }
 
 pub fn mic_stop() needs { GpuSys } { let _ = GpuSys.tb_mic_stop() }
+
+/// The input the microphone reads, with its sample rate and channels.
+pub fn mic_name() -> str needs { GpuSys } {
+    let raw: Vec<u8> = Vec.filled(512, 0u8)
+    let n = GpuSys.tb_mic_name(mut raw)
+    std.text.from_utf8_lossy(raw[0..n])
+}

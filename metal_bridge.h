@@ -24,3 +24,4 @@ void     tb_release(uint64_t handle);
 int32_t  tb_mic_start(void);                     // default input, 16 kHz mono float32; Ctrl-C stops it
 uint64_t tb_mic_read(uint8_t *dst, size_t len); // bytes read (0: none for 2 s; UINT64_MAX: stopped)
 int32_t  tb_mic_stop(void);
+uint64_t tb_mic_name(uint8_t *dst, size_t len); // the input device, its rate and channels, after tb_mic_start

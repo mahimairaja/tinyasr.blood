@@ -520,17 +520,35 @@ priv fn cmd_live(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sy
     let worst: u64 = 0
     if mic {
         mic_start()?
-        if !events { std.sys.Stdio.eprintln("recording from the microphone; Ctrl-C to stop") }
+        std.sys.Stdio.eprintln("recording from ${mic_name()}; Ctrl-C to stop")
+        let peak: f32 = 0.0
+        let empty: u64 = 0
+        let warned = false
+        let said = false
         loop {
             let got = mic_read()
             let x = match got { .Some(v) => v, .None => { break } }
+            empty = if x.len() == 0 { empty + 1 } else { 0 }
+            for v in x { if std.f32.abs(v) > peak { peak = std.f32.abs(v) } }
+            let none = empty >= 2
+            let silent = audio + x.len() >= 48000 && peak < 0.001
+            if !warned && (none || silent) {
+                warned = true
+                let what = if none { "no audio is arriving from the microphone" } else { "the microphone gives only silence" }
+                std.sys.Stdio.eprintln("\r\u{1b}[K${what}: check that this terminal app is on in System Settings > Privacy & Security > Microphone (quit and reopen it after switching it on), and the input in System Settings > Sound")
+            }
             audio += x.len()
             let q0 = std.perf.now_ns()
             s.push(mut d, x)?
             worst = std.num.max(worst, std.perf.now_ns() - q0)
+            if s.partial.len() > 0 || s.commits.len() > 0 { said = true }
             live_show(mut s, events, tty)?
         }
         mic_stop()
+        if !warned && !said && audio >= 48000 {
+            std.sys.Stdio.eprintln("\r\u{1b}[Kheard no speech in ${secs(audio * 62500)} s (loudest level ${std.f64.round(peak.to_f64() * 1000.0) / 10.0}%): speak closer to the microphone, or pick another input in System Settings > Sound")
+        }
+        if timing { std.sys.Stdio.eprintln("microphone: loudest level ${peak}") }
     } else if file.len() > 0 {
         let x = read_wav(std.sys.Fs.read(file)?)?
         audio = x.len()
