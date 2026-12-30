@@ -1,19 +1,28 @@
-<p align="center"><img src="assets/banner.png" alt="tinyasr.blood" width="100%"></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png">
+    <img src="assets/logo-light.png" alt="tinyasr.blood" width="420">
+  </picture>
+</p>
+
+<h3 align="center">Speech to text on your Mac's GPU. 10 minutes of audio in about 3 seconds.</h3>
+
+<p align="center">
+  <a href="https://huggingface.co/mahimairaja/tinyasr.blood"><img src="https://img.shields.io/badge/download-Hugging%20Face-f2cc60?style=flat-square&labelColor=0d1117" alt="Download on Hugging Face"></a>
+  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-79c0ff?style=flat-square&labelColor=0d1117" alt="macOS on Apple Silicon">
+  <img src="https://img.shields.io/badge/GPU-Metal-d2a8ff?style=flat-square&labelColor=0d1117" alt="Metal GPU">
+  <a href="https://huggingface.co/TelegramMessenger/TinyASR"><img src="https://img.shields.io/badge/model-TinyASR%2C%20unchanged-ff7b72?style=flat-square&labelColor=0d1117" alt="Model: TinyASR, unchanged"></a>
+  <img src="https://img.shields.io/badge/license-Apache--2.0-7ee787?style=flat-square&labelColor=0d1117" alt="Apache-2.0 license">
+</p>
+
+Give it a recording, or just talk to it. It runs [TinyASR](https://github.com/dkaraush/tinyasr)'s speech model on the Mac GPU, so there is no API key and no per-minute bill.
 
 <p align="center"><img src="assets/demo.gif" alt="tinyasr.blood: 10 minutes of speech in 3.2 seconds on an M4 MacBook, then live transcription" width="100%"></p>
-
-# tinyasr.blood
-
-**Turn 10 minutes of speech into text in about 3 seconds, on your own Mac.**
-
-Give it a recording, or just talk to it. The work happens on your Mac, so there is no API key and no per-minute bill.
 
 | 10 minutes of speech, M4 MacBook, model loading included | tinyasr.blood | TinyASR, 4 threads |
 |---|---|---|
 | Cut at silences (use this one) | **about 3 s** | 3.9 s |
 | Cut every 20 seconds, a few words can go missing | **about 1.5 s** | 2.3 s |
-
-Download: [huggingface.co/mahimairaja/tinyasr.blood](https://huggingface.co/mahimairaja/tinyasr.blood)
 
 ## Try it
 
