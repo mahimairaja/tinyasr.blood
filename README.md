@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/banner.png" alt="tinyasr.blood" width="100%"></p>
+
 # tinyasr.blood
 
 **Turn 10 minutes of speech into text in about 1.5 seconds, on your own Mac.**
