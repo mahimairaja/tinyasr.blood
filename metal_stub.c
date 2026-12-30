@@ -18,3 +18,6 @@ int32_t tb_enc_dispatch(uint64_t e, uint32_t a, uint32_t b, uint32_t c, uint32_t
 int32_t tb_cb_commit(uint64_t c, uint64_t e) { (void)c; (void)e; return -1; }
 int32_t tb_cb_wait(uint64_t c, uint64_t *a, uint64_t *b) { (void)c; (void)a; (void)b; return -1; }
 void tb_release(uint64_t h) { (void)h; }
+int32_t tb_mic_start(void) { return -1; }
+uint64_t tb_mic_read(uint8_t *d, size_t l) { (void)d; (void)l; return 0; }
+int32_t tb_mic_stop(void) { return 0; }

@@ -480,6 +480,135 @@ priv fn cmd_transcribe(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, 
 }
 
 
+/// live MODEL.tzf --vad VAD.onnx [--mic | FILE.wav] [--events] [--zero-clock]: tinyasr's live session. Audio from the
+/// microphone (--mic, Ctrl-C ends it), FILE.wav, or else 16 kHz mono 16-bit raw PCM on stdin, as it comes. Frozen sentences go to stdout, one per line; the open
+/// text is shown on stderr when stderr is a terminal. --events: "C words" per frozen sentence and "P words" per
+/// change of the open text, on stdout (for checks). --zero-clock: every re-decode counts as instant (deterministic).
+priv fn cmd_live(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, TzfError, GpuError, WavError, VadError } {
+    let vad_path = ""
+    let file = ""
+    let events = false
+    let zero = false
+    let timing = false
+    let mic = false
+    let i: u64 = 2
+    while i < a.len() {
+        if a[i] == "--vad" && i + 1 < a.len() { vad_path = a[i + 1].clone(); i += 2; continue }
+        if a[i] == "--events" { events = true } else if a[i] == "--mic" { mic = true } else if a[i] == "--zero-clock" { zero = true } else if a[i] == "--time" { timing = true } else if a[i] != "-" { file = a[i].clone() }
+        i += 1
+    }
+    if vad_path.len() == 0 { fail VadError { message: "live needs --vad silero_vad.onnx" } }
+    let t0 = std.perf.now_ns()
+    let tz = Tzf.parse(std.sys.Fs.read(a[1])?, keep_tx)?
+    if !has_head(tz) { fail TzfError { message: "this model file has no end-of-turn head (eou_head.*), which live needs" } }
+    let on = text_f32(tz, "vad_on", 0.5)
+    let off = text_f32(tz, "vad_off", 0.35)
+    let m = Encoder.load(mut tz)?
+    let r = Rnnt.load(mut tz)?
+    let h = Head.load(mut tz)?
+    let pieces = tz.pieces.clone()
+    let vad = Vad.load(std.sys.Fs.read(vad_path)?)?
+    let d = open_dev(false)?
+    let gd = GDec.upload(mut d, r)?
+    let g = GEnc.upload_b(mut d, m, 3200, 1)?
+    let e = Engine { g: g, gd: gd, r: r, h: h, fb: Fbank.new(), encodes: 0, enc_ns: 0, fb_ns: 0, sub_ns: 0, vad_ns: 0, dec_ns: 0, head_ns: 0, guess_ns: 0, vad: vad, vs: VadStream.new(0, on, off) }
+    let s = Live.new(move e, move pieces, 4, !zero)
+    let tty = !events && std.sys.Stdio.is_tty(2i32)
+    if tty { std.sys.Stdio.eprintln("listening (ready in ${secs(std.perf.now_ns() - t0)} s)") }
+    let t1 = std.perf.now_ns()
+    let audio: u64 = 0
+    let worst: u64 = 0
+    if mic {
+        mic_start()?
+        if !events { std.sys.Stdio.eprintln("recording from the microphone; Ctrl-C to stop") }
+        loop {
+            let got = mic_read()
+            let x = match got { .Some(v) => v, .None => { break } }
+            audio += x.len()
+            let q0 = std.perf.now_ns()
+            s.push(mut d, x)?
+            worst = std.num.max(worst, std.perf.now_ns() - q0)
+            live_show(mut s, events, tty)?
+        }
+        mic_stop()
+    } else if file.len() > 0 {
+        let x = read_wav(std.sys.Fs.read(file)?)?
+        audio = x.len()
+        let k: u64 = 0
+        while k < x.len() {
+            let e2 = std.num.min(x.len(), k + 5120)
+            let q0 = std.perf.now_ns()
+            s.push(mut d, x[k..e2])?
+            worst = std.num.max(worst, std.perf.now_ns() - q0)
+            live_show(mut s, events, tty)?
+            k = e2
+        }
+    } else {
+        let carry: Vec<u8> = []
+        loop {
+            let buf = std.bytes.Bytes.with_capacity(10240)
+            let n = std.sys.Stdio.read_in_max(mut buf, 10240)?
+            if n == 0 { break }
+            for b in buf.view_of() { carry.push(b) }
+            let ns = carry.len() / 2
+            let x: Vec<f32> = Vec.with_capacity(ns)
+            for q in 0u64..ns {
+                let v = (carry[2 * q].to_u32() | (carry[2 * q + 1].to_u32() << 8)).to_u64()
+                let iv = if v >= 32768 { v.to_i64() - 65536 } else { v.to_i64() }
+                x.push(iv.to_f32() / 32768.0)
+            }
+            let rest: Vec<u8> = []
+            for q in 2 * ns..carry.len() { rest.push(carry[q]) }
+            carry = rest
+            audio += ns
+            let q0 = std.perf.now_ns()
+            s.push(mut d, x)?
+            worst = std.num.max(worst, std.perf.now_ns() - q0)
+            live_show(mut s, events, tty)?
+        }
+    }
+    s.finish(mut d)?
+    live_show(mut s, events, tty)?
+    if tty { std.sys.Stdio.write_err_bytes(std.bytes.of_str("\r\u{1b}[K"))? }
+    if timing {
+        std.sys.Stdio.eprintln("audio ${secs(audio * 62500)} s; ${s.redecodes} re-decodes, ${s.eous} end-of-turn checks; ${secs(std.perf.now_ns() - t1)} s in all, longest step ${ms(worst)} ms")
+    }
+    0
+}
+
+/// What the live session has to show: frozen lines out, the open text as the terminal's last line.
+priv fn live_show(mut s: Live, events: bool, tty: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = ""
+    for c in s.commits {
+        if events { out.push("C ") }
+        out.push(c)
+        out.push("\n")
+    }
+    if s.commits.len() > 0 && tty { std.sys.Stdio.write_err_bytes(std.bytes.of_str("\r\u{1b}[K"))? }
+    s.commits = []
+    if out.len() > 0 { std.sys.Stdio.write_out(std.bytes.of_str(out))? }
+    if s.partial_new {
+        s.partial_new = false
+        if events { std.sys.Stdio.write_out(std.bytes.of_str("P ${s.partial}\n"))? }
+        else if tty {
+            let p = s.partial.clone()
+            if p.len() > 160 { p = "...${p[p.len() - 157..p.len()]}" }
+            std.sys.Stdio.write_err_bytes(std.bytes.of_str("\r\u{1b}[K\u{1b}[2m${p}\u{1b}[0m"))?
+        }
+    }
+}
+
+/// live, with its failures as one line on stderr.
+priv fn run_live(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    cmd_live(a) catch {
+        WavError { message: m } => { std.sys.Stdio.eprintln("error: $m"); 1u8 }
+        TzfError { message: m } => { std.sys.Stdio.eprintln("error: $m"); 1u8 }
+        GpuError { message: m } => { std.sys.Stdio.eprintln("error (GPU): $m"); 1u8 }
+        VadError { message: m } => { std.sys.Stdio.eprintln("error: $m"); 1u8 }
+        std.sys.IoError { path: p, .. } => { std.sys.Stdio.eprintln("error: cannot read $p"); 1u8 }
+    }
+}
+
 /// transcribe, with its failures as one line on stderr.
 priv fn run_transcribe(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
     cmd_transcribe(a) catch {
@@ -492,7 +621,7 @@ priv fn run_transcribe(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, 
 }
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage:\n  tinyasr-blood transcribe MODEL.tzf FILE.wav [--time] [--cpu] [--batch N]\n      16 kHz mono 16-bit WAV in, text out (one line per 20 s of audio)\n      --time: stage timings on stderr; --cpu: encoder on the CPU (slow, for checking); --batch: pieces per GPU pass (4)\n  tinyasr-blood check MODEL.tzf FEATS.f32 [emu] [REF_ENC.f32]\n  tinyasr-blood check2 MODEL.tzf FEATS.f32\n  tinyasr-blood bench MODEL.tzf PIECES.bin [emu|B]\n  tinyasr-blood fbcheck FILE.wav PIECES.bin")
+    std.sys.Stdio.eprintln("usage:\n  tinyasr-blood transcribe MODEL.tzf FILE.wav [--vad silero_vad.onnx] [--time] [--cpu] [--batch N]\n      16 kHz mono 16-bit WAV in, text out; --vad: cut at silences as tinyasr does (else every 20 s)\n      --time: stage timings on stderr; --cpu: encoder on the CPU (slow, for checking); --batch: pieces per GPU pass (4)\n  tinyasr-blood live MODEL.tzf --vad silero_vad.onnx [--mic | FILE.wav] [--time]\n      live text: from the microphone (--mic, Ctrl-C ends), a WAV, or raw 16 kHz mono s16le on stdin\n  tinyasr-blood check MODEL.tzf FEATS.f32 [emu] [REF_ENC.f32]\n  tinyasr-blood check2 MODEL.tzf FEATS.f32\n  tinyasr-blood bench MODEL.tzf PIECES.bin [emu|B]\n  tinyasr-blood fbcheck FILE.wav PIECES.bin")
     2
 }
 
@@ -506,6 +635,7 @@ pub fn main() -> u8 fails { std.sys.IoError, TzfError, GpuError, WavError, VadEr
                 "bench" => cmd_bench(a)?
                 "check2" => cmd_check2(a)?
                 "transcribe" => provide { std.tasks.PoolTasks } { run_transcribe(a) }
+                "live" => provide { std.tasks.PoolTasks } { run_live(a) }
                 "fbcheck" => provide { std.tasks.PoolTasks } { cmd_fbcheck(a)? }
                 "headcheck" => provide { std.tasks.PoolTasks } { cmd_headcheck(a)? }
                 "beambench" => cmd_beambench(a)?

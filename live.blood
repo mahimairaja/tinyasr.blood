@@ -1,0 +1,352 @@
+/// tinyasr's live session (session.rs `Session`), second pass only: tinyasr's own mode for when its streaming pass
+/// cannot keep up, here the normal one, since the GPU re-decodes the open sentence in a few milliseconds. Audio comes
+/// in 40 ms frames; Silero VAD flags each one. The "open" region (after the last frozen sentence) is decoded again with
+/// full context at every short pause and every 0.32 s of new speech, with left context before it. A sentence ends when
+/// the end-of-turn head says the speaker has finished (asked at 0.24 s of silence, again at 0.48 s), after 3 s of
+/// silence, or when a re-decode writes . ? ! and the next sentence has already started. `live_finish` freezes the rest.
+namespace ta
+
+priv const SR: i64 = 16000
+priv const FRI: i64 = 640
+priv const CTX: i64 = 64000        // left context of every re-decode (4 s)
+priv const PAUSE: i64 = 8          // frames of quiet that count as a pause (0.32 s)
+priv const PAD: i64 = 6            // silence the end-of-turn head is asked after (0.24 s)
+priv const REFRESH: i64 = 5120     // re-decode at least this often while there is new speech (0.32 s)
+priv const ONSET: u64 = 5          // frames of speech a re-decode waits for when a sound begins
+priv const HEARD: u64 = 10         // frames of speech behind words that stay when a re-decode writes nothing
+priv const SURE: f64 = 1.5         // audio a re-decode must have heard after a sentence end before it is frozen (s)
+priv const CAPS: i64 = 320000      // re-decoded length that forces a cut at the longest pause (20 s)
+priv const EOU_WIN: i64 = 480000   // the end-of-turn head hears at most this much of the turn (30 s)
+
+/// A live session. `aud` keeps all the audio; `aud0` is where tinyasr's trimmed buffer would start, which bounds
+/// what a re-decode and the end-of-turn head can hear, so the results match.
+pub struct Live {
+    pub e: Engine
+    pub pieces: Vec<str>
+    pub beam: u64
+    pub clock: bool
+    pub aud: Vec<f32>
+    pub pending: Vec<f32>
+    pub vfs: Vec<bool>
+    pub aud0: i64
+    pub pos: i64
+    pub open0: i64
+    pub open: Vec<W>
+    pub sure: Vec<W>
+    pub heard: u64
+    pub full_at: i64
+    pub full_dirty: bool
+    pub quiet: i64
+    pub spoke: bool
+    pub eou: bool
+    pub turn0: i64
+    pub gap: f64
+    pub ctx_len: i64
+    pub ended: bool
+    pub dec_len: i64
+    pub last_shown: str
+    pub finished: bool
+    pub unfinished: bool
+    pub open_ends: Vec<W>
+    pub prev_ends: Vec<W>
+    /// What changed since the caller last took it: frozen lines, and the open text when it changed.
+    pub commits: Vec<str>
+    pub partial: str
+    pub partial_new: bool
+    pub redecodes: u64
+    pub eous: u64
+}
+
+pub fn Live.new(move e: Engine, move pieces: Vec<str>, beam: u64, clock: bool) -> Live {
+    Live { e: e, pieces: pieces, beam: beam, clock: clock, aud: [], pending: [], vfs: [], aud0: 0, pos: 0, open0: 0,
+        open: [], sure: [], heard: 0, full_at: 0, full_dirty: false, quiet: 0, spoke: false, eou: false, turn0: 0,
+        gap: 0.0, ctx_len: 0, ended: true, dec_len: 0, last_shown: "\u{1}", finished: false, unfinished: false,
+        open_ends: [], prev_ends: [], commits: [], partial: "", partial_new: false, redecodes: 0, eous: 0 }
+}
+
+/// Lower case letters and digits only (tinyasr's text::norm).
+priv fn norm(w: str) -> str {
+    let s = ""
+    for c in w.chars() { if std.text.is_alphanumeric(c) { std.text.push_char(mut s, std.text.lower_char(c)) } }
+    s
+}
+
+priv fn near(w: W, l: [W]) -> bool {
+    let nw = norm(w.w)
+    for o in l { if std.f64.abs(o.te - w.te) < 0.5 && norm(o.w) == nw { return true } }
+    false
+}
+
+priv fn imax(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+priv fn imin(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+priv fn round_i(x: f64) -> i64 { std.f64.round(x).to_i64() }
+
+/// Samples [a, b) of what tinyasr would still hold.
+priv fn Live.audio(s: Live, a: i64, b: i64) -> Vec<f32> {
+    let lo = imin(imax(a, s.aud0), s.pos)
+    let hi = imin(imax(b, lo), s.pos)
+    s.aud[lo.to_u64()..hi.to_u64()].to_vec()
+}
+
+/// The end-of-turn head on the turn so far (at most 30 s); -1 when there is too little audio.
+priv fn Live.ask(mut s: Live, mut d: Dev, extra_pad: u64) -> f32 needs { GpuSys, std.tasks.Tasks } fails { GpuError } {
+    let from = imax(imax(s.aud0, s.turn0), s.pos - EOU_WIN)
+    let turn = s.audio(from, s.pos)
+    for _k in 0u64..extra_pad { turn.push(0.0) }
+    s.eous += 1
+    s.e.eou(mut d, turn, s.aud)?
+}
+
+/// Keep only what a re-decode can still need (the open region and its left context).
+priv fn Live.trim(mut s: Live) {
+    let keep = imax(s.open0 - CTX, 0)
+    let k = imax((keep - s.aud0) / FRI, 0)
+    let k2 = imin(k, (s.pos - s.aud0) / FRI)
+    s.aud0 += k2 * FRI
+}
+
+priv fn Live.cap_first(s: Live) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..s.open.len() { out.push(if i == 0 && s.ended { cap(s.open[i].w) } else { s.open[i].w.clone() }) }
+    out
+}
+
+/// The open words, when they change.
+priv fn Live.display(mut s: Live) {
+    let ws = s.cap_first()
+    if s.unfinished && ws.len() > 0 && open_end(ws[ws.len() - 1]) {
+        let q = ws.len() - 1
+        ws[q] = close(ws[q], false)
+    }
+    let key = ""
+    for w in ws { key.push(w); key.push(" ") }
+    if key != s.last_shown {
+        s.last_shown = key.clone()
+        s.partial = if key.len() > 0 { key[0..key.len() - 1].clone() } else { "" }
+        s.partial_new = true
+    }
+}
+
+/// The first n open words are final; the open region restarts at sample `cut`, with `ctx` samples of left context.
+priv fn Live.freeze(mut s: Live, n: u64, cut: i64, ctx: i64) {
+    if n == 0 { return }
+    let ws: Vec<str> = []
+    for i in 0u64..n { ws.push(s.open[i].w.clone()) }
+    if s.ended { ws[0] = cap(ws[0]) }
+    let line = ""
+    let bq = balance_quotes(ws)
+    for i in 0u64..bq.len() { if i > 0 { line.push(" ") }; line.push(bq[i]) }
+    s.commits.push(line)
+    s.ended = is_end(s.open[n - 1].w)
+    let b = round_i(cut.to_f64() / FRI.to_f64()) * FRI
+    let rest: Vec<W> = []
+    for i in n..s.open.len() { rest.push(s.open[i].clone()) }
+    s.open = rest
+    s.open0 = b
+    s.ctx_len = ctx
+    s.trim()
+}
+
+priv fn Live.commit(mut s: Live, all: bool) {
+    if all {
+        let p = s.pos
+        s.freeze(s.open.len(), p, 0)
+        return
+    }
+    let n = s.open.len()
+    if n < 2 { return }
+    // a sentence end the next sentence has followed, once the re-decode heard SURE of audio after it and the one
+    // before wrote it there too
+    let j = n - 1
+    while j > 0 {
+        j -= 1
+        if is_end(s.open[j].w) {
+            let te = s.open[j].te
+            let heard = s.full_at.to_f64() / SR.to_f64() - te >= SURE
+            let nw = norm(s.open[j].w)
+            let before = false
+            for pe in s.prev_ends { if std.f64.abs(pe.te - te) < 0.12 && pe.w == nw { before = true } }
+            if !heard || !before { return }
+            let cut = round_i((te + s.open[j + 1].t) / 2.0 * SR.to_f64())
+            s.freeze(j + 1, cut, SR)
+            return
+        }
+    }
+    // no sentence end: when the re-decoded audio passes 20 s, cut at the longest pause between words
+    if s.dec_len > CAPS {
+        let lp = longest_pause(s.open)
+        if lp < n {
+            let cut = round_i((s.open[lp].te + s.open[lp + 1].t) / 2.0 * SR.to_f64())
+            s.freeze(lp + 1, cut, CTX)
+        }
+    }
+}
+
+/// The open region decoded again with full context.
+priv fn Live.redecode(mut s: Live, mut d: Dev, final_pass: bool) needs { GpuSys, std.tasks.Tasks } fails { GpuError } {
+    let a = (imax(s.aud0, s.open0 - s.ctx_len) / FRI).to_u64()
+    let b = (s.pos / FRI).to_u64()
+    if b.to_i64() * FRI - s.open0 < SR / 5 { return }
+    // flags not stored yet (the current frame, at a sentence end) count as silence
+    let fl: Vec<bool> = Vec.with_capacity(b)
+    for f in 0u64..b { fl.push(f < s.vfs.len() && s.vfs[f]) }
+    let (x, map) = compress(s.aud, fl, a, b, true)
+    s.dec_len = map.len().to_i64() * FRI
+    if map.len() == 0 { return }
+    let t0 = std.perf.now_ns()
+    let (enc, te) = s.e.encode_audio(mut d, x, s.aud)?
+    let tf = s.e.search(mut d, enc, te, s.beam)?
+    s.redecodes += 1
+    let secs = if s.clock { (std.perf.now_ns() - t0).to_f64() / 1000000000.0 } else { 0.0 }
+    s.gap = 1.5 * secs * SR.to_f64()
+    let all = words_t(s.pieces, tf, map)
+    let prev = s.open.clone()
+    // the left context's own words are dropped
+    let o0 = s.open0.to_f64() / SR.to_f64() - 0.02
+    let open: Vec<W> = []
+    for w in all { if w.t >= o0 { open.push(w.clone()) } }
+    // words two re-decodes in a row wrote stay when this one writes fewer; one that writes nothing keeps those
+    // heard from enough speech
+    let wrote = open.len() > 0
+    if open.len() < prev.len() {
+        let t1 = if open.len() > 0 { open[0].t - 0.1 } else { 1.0e300 }
+        let keep: Vec<W> = []
+        for w in prev { if w.te < t1 && (near(w, s.sure) || (open.len() == 0 && s.heard >= HEARD)) { keep.push(w.clone()) } }
+        for w in open { keep.push(w.clone()) }
+        open = keep
+    }
+    if wrote {
+        let h: u64 = 0
+        for f in a..std.num.min(b, s.vfs.len()) { if s.vfs[f] { h += 1 } }
+        s.heard = h
+    }
+    let sure: Vec<W> = []
+    for w in open { if near(w, prev) { sure.push(w.clone()) } }
+    s.sure = sure
+    let ends: Vec<W> = []
+    for w in open { if is_end(w.w) { ends.push(W { w: norm(w.w), t: w.t, te: w.te }) } }
+    s.prev_ends = s.open_ends.clone()
+    s.open_ends = ends
+    s.open = open
+    s.full_at = b.to_i64() * FRI
+    s.full_dirty = false
+    s.commit(false)
+    let _ = final_pass
+}
+
+/// The speaker finished a sentence: the open text is frozen, with a full stop if the model wrote no end mark.
+priv fn Live.end_sentence(mut s: Live, mut d: Dev) needs { GpuSys, std.tasks.Tasks } fails { GpuError } {
+    if s.full_dirty || s.full_at < s.pos - FRI { s.redecode(mut d, true)? }
+    s.spoke = false
+    s.unfinished = false
+    s.turn0 = s.pos
+    if s.open.len() == 0 {
+        // nothing said (a noise the VAD took for speech): done with this audio
+        s.open0 = s.pos - FRI
+        s.ctx_len = 0
+        s.trim()
+        return
+    }
+    let q = s.open.len() - 1
+    if !is_end(s.open[q].w) {
+        let w = s.open[q].clone()
+        let t = trim_trail(w.w)
+        t.push(".")
+        w.w = t
+        s.open[q] = w
+    }
+    let p = s.pos - FRI
+    s.freeze(s.open.len(), p, 0)
+}
+
+/// End of audio with the last sentence open: the end-of-turn head decides between a full stop and "...".
+priv fn Live.close_last(mut s: Live, mut d: Dev) needs { GpuSys, std.tasks.Tasks } fails { GpuError } {
+    if s.open.len() == 0 { return }
+    let q = s.open.len() - 1
+    if !open_end(s.open[q].w) { return }
+    let pad = ((PAD - imin(s.quiet, PAD)) * FRI).to_u64()
+    let p = s.ask(mut d, pad)?
+    if p < 0.0 { return }
+    let w = s.open[q].clone()
+    w.w = close(w.w, p > 0.5)
+    s.open[q] = w
+}
+
+/// One 40 ms frame whose speech flag is `voiced`.
+priv fn Live.frame(mut s: Live, mut d: Dev, voiced: bool) needs { GpuSys, std.tasks.Tasks } fails { GpuError } {
+    if voiced {
+        s.spoke = true
+        s.eou = false
+        s.unfinished = false
+    } else if s.spoke {
+        let q = s.quiet + 1
+        s.quiet = q
+        if q == 6 {
+            let p = s.ask(mut d, 0)?
+            if p >= 0.0 { if p > 0.5 { s.eou = true } else { s.unfinished = true } }
+        } else if q == 12 {
+            let end = s.eou
+            if !end {
+                let p = s.ask(mut d, 0)?
+                if p >= 0.0 {
+                    end = p > 0.5
+                    s.unfinished = !end
+                }
+            }
+            s.eou = false
+            if end { s.end_sentence(mut d)? }
+        } else if q == 75 {
+            s.end_sentence(mut d)?
+        }
+        s.quiet = q - 1
+    }
+    s.quiet = if voiced { 0 } else { s.quiet + 1 }
+    s.vfs.push(voiced)
+    if voiced { s.full_dirty = true }
+    // not on the first moments of a sound: the model guesses whole words from 40 ms of it
+    let onset = false
+    if voiced {
+        let n = s.vfs.len()
+        for k in 0u64..std.num.min(ONSET, n) { if !s.vfs[n - 1 - k] { onset = true } }
+    }
+    if s.full_dirty && !onset && (s.pos - s.full_at).to_f64() >= s.gap && (s.quiet >= PAUSE || s.pos - s.full_at >= REFRESH) {
+        s.redecode(mut d, false)?
+    }
+    s.display()
+}
+
+/// Feed 16 kHz audio (any length).
+pub fn Live.push(mut s: Live, mut d: Dev, x: [f32]) needs { GpuSys, std.tasks.Tasks } fails { GpuError } {
+    if s.finished { return }
+    for v in x { s.pending.push(v) }
+    let n = s.pending.len() / FR
+    if n == 0 { return }
+    let f0 = s.aud.len() / FR
+    for k in 0u64..n * FR { s.aud.push(s.pending[k]) }
+    let rest: Vec<f32> = []
+    for k in n * FR..s.pending.len() { rest.push(s.pending[k]) }
+    s.pending = rest
+    // the VAD over the new frames at once (a frame's flag depends only on the audio up to it)
+    s.e.vs.frames = s.aud.len() / FR
+    while !s.e.vs.done() { s.e.vad.advance(mut s.e.vs, s.aud, 1250) }
+    for f in f0..f0 + n {
+        s.pos += FRI
+        let v = s.e.vs.vf[f]
+        s.frame(mut d, v)?
+    }
+}
+
+/// End of audio: everything is frozen.
+pub fn Live.finish(mut s: Live, mut d: Dev) needs { GpuSys, std.tasks.Tasks } fails { GpuError } {
+    if s.finished { return }
+    if s.pending.len() > 0 {
+        let z: Vec<f32> = []
+        for _k in 0u64..FR - s.pending.len() { z.push(0.0) }
+        s.push(mut d, z)?
+    }
+    s.finished = true
+    s.redecode(mut d, true)?
+    s.close_last(mut d)?
+    s.commit(true)
+    s.display()
+}

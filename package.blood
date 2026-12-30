@@ -8,7 +8,7 @@ Package {
             c_sources: ["metal_bridge.m"]
             include_dirs: ["."]
             c_flags: ["-fobjc-arc", "-O2", "-Wall"]
-            frameworks: ["Metal", "Foundation"]
+            frameworks: ["Metal", "Foundation", "AVFoundation"]
         }
         linux: Link {
             c_sources: ["metal_stub.c"]

@@ -133,3 +133,91 @@ int32_t tb_cb_wait(uint64_t cb, uint64_t *t0, uint64_t *t1) {
     }
 }
 void tb_release(uint64_t h) { if (h) { id o = (__bridge_transfer id)(void *)(uintptr_t)h; (void)o; } }
+
+// ---- microphone: the default input through AVAudioEngine, converted to 16 kHz mono float32 into a buffer that
+// tb_mic_read drains. Ctrl-C stops it (tb_mic_read then returns UINT64_MAX), so the caller can finish cleanly.
+#import <AVFoundation/AVFoundation.h>
+#include <os/lock.h>
+#include <signal.h>
+
+static AVAudioEngine *tb_mic_engine;
+static AVAudioConverter *tb_mic_conv;
+static NSMutableData *tb_mic_buf;
+static os_unfair_lock tb_mic_lock = OS_UNFAIR_LOCK_INIT;
+static volatile sig_atomic_t tb_mic_stopped;
+
+static void tb_mic_sigint(int sig) { (void)sig; tb_mic_stopped = 1; }
+
+int32_t tb_mic_start(void) {
+    @autoreleasepool {
+        AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+        if (st == AVAuthorizationStatusNotDetermined) {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block BOOL ok = NO;
+            [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL g) { ok = g; dispatch_semaphore_signal(sem); }];
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            if (!ok) return tb_fail("microphone access was not allowed");
+        } else if (st != AVAuthorizationStatusAuthorized) {
+            return tb_fail("microphone access is off for this terminal: allow it in System Settings > Privacy & Security > Microphone");
+        }
+        tb_mic_engine = [[AVAudioEngine alloc] init];
+        AVAudioInputNode *in = tb_mic_engine.inputNode;
+        AVAudioFormat *src = [in outputFormatForBus:0];
+        if (src.sampleRate <= 0 || src.channelCount == 0) return tb_fail("no microphone input");
+        AVAudioFormat *dst = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32 sampleRate:16000 channels:1 interleaved:NO];
+        tb_mic_conv = [[AVAudioConverter alloc] initFromFormat:src toFormat:dst];
+        if (!tb_mic_conv) return tb_fail("cannot convert the microphone's audio to 16 kHz");
+        tb_mic_buf = [NSMutableData data];
+        tb_mic_stopped = 0;
+        signal(SIGINT, tb_mic_sigint);
+        [in installTapOnBus:0 bufferSize:4096 format:src block:^(AVAudioPCMBuffer *b, AVAudioTime *when) {
+            (void)when;
+            AVAudioFrameCount cap = (AVAudioFrameCount)(b.frameLength * 16000.0 / src.sampleRate) + 64;
+            AVAudioPCMBuffer *o = [[AVAudioPCMBuffer alloc] initWithPCMFormat:dst frameCapacity:cap];
+            __block BOOL given = NO;
+            NSError *err = nil;
+            [tb_mic_conv convertToBuffer:o error:&err withInputFromBlock:^AVAudioBuffer *(AVAudioPacketCount n, AVAudioConverterInputStatus *s) {
+                (void)n;
+                if (given) { *s = AVAudioConverterInputStatus_NoDataNow; return nil; }
+                given = YES; *s = AVAudioConverterInputStatus_HaveData; return b;
+            }];
+            if (o.frameLength > 0) {
+                os_unfair_lock_lock(&tb_mic_lock);
+                [tb_mic_buf appendBytes:o.floatChannelData[0] length:o.frameLength * sizeof(float)];
+                os_unfair_lock_unlock(&tb_mic_lock);
+            }
+        }];
+        NSError *err = nil;
+        [tb_mic_engine prepare];
+        if (![tb_mic_engine startAndReturnError:&err]) return tb_fail_ns(err, "cannot start the microphone");
+        return 0;
+    }
+}
+
+uint64_t tb_mic_read(uint8_t *dst, size_t len) {
+    for (int k = 0; k < 400; k++) { // up to 2 s
+        if (tb_mic_stopped) return UINT64_MAX;
+        os_unfair_lock_lock(&tb_mic_lock);
+        size_t have = tb_mic_buf.length;
+        size_t n = have < len ? have : len;
+        n -= n % sizeof(float);
+        if (n > 0) {
+            memcpy(dst, tb_mic_buf.bytes, n);
+            [tb_mic_buf replaceBytesInRange:NSMakeRange(0, n) withBytes:NULL length:0];
+        }
+        os_unfair_lock_unlock(&tb_mic_lock);
+        if (n > 0) return n;
+        usleep(5000);
+    }
+    return 0;
+}
+
+int32_t tb_mic_stop(void) {
+    if (tb_mic_engine) {
+        [tb_mic_engine.inputNode removeTapOnBus:0];
+        [tb_mic_engine stop];
+        tb_mic_engine = nil;
+    }
+    signal(SIGINT, SIG_DFL);
+    return 0;
+}

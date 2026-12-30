@@ -19,6 +19,9 @@ pub shareable extern service GpuSys {
     priv fn tb_cb_commit(cb: u64, enc: u64) -> i32 = "tb_cb_commit";
     priv fn tb_cb_wait(cb: u64, mut out_t0: u64, mut out_t1: u64) -> i32 = "tb_cb_wait";
     priv fn tb_release(handle: u64) = "tb_release";
+    priv fn tb_mic_start() -> i32 = "tb_mic_start";
+    priv fn tb_mic_read(mut dst: [u8]) -> u64 = "tb_mic_read";
+    priv fn tb_mic_stop() -> i32 = "tb_mic_stop";
 }
 
 pub struct GpuError { pub message: str }
@@ -570,3 +573,18 @@ priv fn emu_run(mut st: Vec<Vec<f32>>, name: str, consts: [u32], b: [Bind], p: [
         _ => {}
     }
 }
+
+/// Starts the default microphone (16 kHz mono); asks for access the first time.
+pub fn mic_start() needs { GpuSys } fails { GpuError } { check(GpuSys.tb_mic_start())? }
+
+/// The microphone's samples since the last call (waits for some, at most 2 s); None once Ctrl-C was pressed.
+pub fn mic_read() -> Option<Vec<f32>> needs { GpuSys } {
+    let raw: Vec<u8> = Vec.filled(64000, 0u8)
+    let n = GpuSys.tb_mic_read(mut raw)
+    if n == 18446744073709551615u64 { return .None }
+    let out: Vec<f32> = Vec.with_capacity(n / 4)
+    for k in 0u64..n / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, 4 * k))) }
+    .Some(out)
+}
+
+pub fn mic_stop() needs { GpuSys } { let _ = GpuSys.tb_mic_stop() }

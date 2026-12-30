@@ -21,3 +21,6 @@ int32_t  tb_enc_dispatch(uint64_t enc, uint32_t gx, uint32_t gy, uint32_t gz, ui
 int32_t  tb_cb_commit(uint64_t cb, uint64_t enc);
 int32_t  tb_cb_wait(uint64_t cb, uint64_t *out_gpu_start_ns, uint64_t *out_gpu_end_ns);
 void     tb_release(uint64_t handle);
+int32_t  tb_mic_start(void);                     // default input, 16 kHz mono float32; Ctrl-C stops it
+uint64_t tb_mic_read(uint8_t *dst, size_t len); // bytes read (0: none for 2 s; UINT64_MAX: stopped)
+int32_t  tb_mic_stop(void);
