@@ -17,3 +17,20 @@ cargo build --release --example transcribe20
 ```
 
 Timings go to stderr, the transcript to stdout.
+
+## The other two modes
+
+- `transcribe --vad` is checked against tinyasr's own `examples/filetx.rs`, unchanged:
+  `./target/release/examples/filetx en.tzf silero_vad.onnx FILE.wav 4`.
+- `live` is checked against `livetx.rs`, which runs tinyasr's live `Session` over a WAV with a
+  clock that counts every re-decode as instant, so both sides re-decode at the same moments.
+  `tinyasr-session.patch` lets `TA_SKIP_STREAM=1` run the session in its second-pass-only mode,
+  the mode `tinyasr-blood live` uses. Compare its "C" lines with
+  `tinyasr-blood live en.tzf --vad silero_vad.onnx FILE.wav --events --zero-clock`:
+
+```sh
+git apply /path/to/tinyasr.blood/reference/tinyasr-session.patch
+cp /path/to/tinyasr.blood/reference/livetx.rs examples/
+cargo build --release --example livetx
+TA_SKIP_STREAM=1 ./target/release/examples/livetx en.tzf silero_vad.onnx FILE.wav 4
+```

@@ -1,0 +1,13 @@
+diff --git a/src/session.rs b/src/session.rs
+index 21ba657..3552202 100644
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -132,7 +132,7 @@ impl<'m> Session<'m> {
+             finished: false,
+             ev: Vec::new(),
+             unfinished: false,
+-            skip_stream: false,
++            skip_stream: std::env::var("TA_SKIP_STREAM").is_ok(), // local: second pass only, for tinyasr-blood checks
+             stream_secs: 0.0,
+             stream_aud: 0,
+             open_ends: Vec::new(),
