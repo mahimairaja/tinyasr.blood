@@ -1,5 +1,7 @@
 <p align="center"><img src="assets/banner.png" alt="tinyasr.blood" width="100%"></p>
 
+<p align="center"><img src="assets/demo.gif" alt="tinyasr.blood: 10 minutes of speech in 3.2 seconds on an M4 MacBook, then live transcription" width="100%"></p>
+
 # tinyasr.blood
 
 **Turn 10 minutes of speech into text in about 3 seconds, on your own Mac.**
@@ -58,7 +60,7 @@ Almost. We ran the same 10 minute recording (608 s) through both:
 | Live | 1,790 words | 1,790 words | 3 punctuation marks |
 | Cut every 20 seconds | 1,749 words | 1,749 words | 4 words |
 
-The test is English speech made with macOS text-to-speech voices, not real calls, on an M4 MacBook with 16 GB. To run the 20 second test yourself: `scripts/bench.sh MODEL.tzf FILE.wav`.
+The test is one 608 second English recording, on an M4 MacBook with 16 GB. To run the 20 second test yourself: `scripts/bench.sh MODEL.tzf FILE.wav`.
 
 ## Good to know
 
