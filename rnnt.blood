@@ -99,7 +99,7 @@ pub fn Rnnt.decoder_y(r: Rnnt, ctx: [u64]) -> Vec<f32> {
 pub fn Rnnt.logits(r: Rnnt, ep: [f32], dp: [f32]) -> Vec<f32> {
     let jd = ep.len()
     let h: Vec<f32> = Vec.with_capacity(jd)
-    for j in 0u64..jd { h.push(std.f32.tanh(ep[j] + dp[j])) }
+    for j in 0u64..jd { h.push(ta_tanh(ep[j] + dp[j])) }
     let z: Vec<f32> = Vec.with_capacity(r.ids.len())
     for id in r.ids {
         let a: f32 = r.out.b[id]

@@ -191,6 +191,54 @@ priv fn cmd_vadcheck(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.task
     if p.len() == r.len() && flips == 0 { 0 } else { 1 }
 }
 
+
+/// headcheck MODEL.tzf HEAD.bin: the end-of-turn head on tinyasr's own encoder output of every query it made
+/// (dumped as te, n ids, ids, p, enc), against its P and its greedy tokens.
+priv fn cmd_headcheck(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, TzfError } {
+    let tz = Tzf.parse(std.sys.Fs.read(a[1])?, { n => n.starts_with("eou_head") || n.starts_with("decoder") || n.starts_with("joiner") })?
+    let r = Rnnt.load(mut tz)?
+    let h = Head.load(mut tz)?
+    let b = std.sys.Fs.read(a[2])?
+    let pos: u64 = 0
+    let q: u64 = 0
+    let mx: f32 = 0.0
+    let flips: u64 = 0
+    let tokdiff: u64 = 0
+    let tg: u64 = 0
+    let th: u64 = 0
+    while pos < b.len() {
+        let te = std.bytes.load_u32_le(b, pos).to_u64()
+        let ni = std.bytes.load_u32_le(b, pos + 4).to_u64()
+        pos += 8
+        let ids: Vec<u64> = []
+        for i in 0u64..ni { ids.push(std.bytes.load_u32_le(b, pos + 4 * i).to_u64()) }
+        pos += 4 * ni
+        let pr = std.f32.from_bits(std.bytes.load_u32_le(b, pos))
+        pos += 4
+        let enc = read_f32s(b[pos..pos + 4 * te * 512])
+        pos += 4 * te * 512
+        let t0 = std.perf.now_ns()
+        let toks = r.greedy(enc, te)
+        let t1 = std.perf.now_ns()
+        let p = h.prob(enc, te, head_y(r, toks))
+        let t2 = std.perf.now_ns()
+        tg += t1 - t0
+        th += t2 - t1
+        let same = toks.len() == ids.len()
+        if same { for i in 0u64..ids.len() { if toks[i] != ids[i] { same = false } } }
+        if !same { tokdiff += 1 }
+        // the head alone, on tinyasr's tokens
+        let p2 = h.prob(enc, te, head_y(r, ids))
+        let d = std.f32.abs(p2 - pr)
+        if d > mx { mx = d }
+        if (p > 0.5) != (pr > 0.5) { flips += 1 }
+        std.sys.Stdio.write_out("query $q: $te frames, P tinyasr $pr, here $p2 (own greedy $p), tokens ${if same { "same" } else { "DIFFER" }}\n")?
+        q += 1
+    }
+    std.sys.Stdio.write_out("head: $q queries, max abs P diff $mx, decisions flipped $flips, greedy token lists differing $tokdiff; greedy ${ms(tg)} ms, head ${ms(th)} ms\n")?
+    if flips == 0 { 0 } else { 1 }
+}
+
 priv fn keep_all(name: str) -> bool {
     name.starts_with("encoder") || name.starts_with("lang_embed") || name.starts_with("decoder") || name.starts_with("joiner")
 }
@@ -360,6 +408,7 @@ pub fn main() -> u8 fails { std.sys.IoError, TzfError, GpuError, WavError, VadEr
                 "check2" => cmd_check2(a)?
                 "transcribe" => provide { std.tasks.PoolTasks } { run_transcribe(a) }
                 "fbcheck" => provide { std.tasks.PoolTasks } { cmd_fbcheck(a)? }
+                "headcheck" => provide { std.tasks.PoolTasks } { cmd_headcheck(a)? }
                 "vadcheck" => provide { std.tasks.PoolTasks } { cmd_vadcheck(a)? }
                 _ => usage()
             }

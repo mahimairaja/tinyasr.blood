@@ -1,0 +1,84 @@
+/// tinyasr's end-of-turn head (eou_head.py, `Head::prob` and `Model::head_on` in model.rs): P(the speaker has
+/// finished) from the last 50 encoder frames (attention pooled, plus the last one) and the prediction network
+/// output after the last text tokens of a greedy decode (<eou>, id 12, skipped). Small: it runs on the CPU.
+namespace ta
+
+pub const HEAD_K: u64 = 50
+
+pub struct Head {
+    e: Linear     // hd x enc_dim
+    pos: Vec<f32> // HEAD_K x hd
+    att: Linear   // 1 x hd
+    d: Linear     // dd x dec_dim
+    out0: Linear  // o0 x (2 hd + dd)
+    out2: Linear  // 1 x o0
+}
+
+/// Whether the model file has a head.
+pub fn has_head(t: Tzf) -> bool { t.tensors.lookup("eou_head.e.0.weight").is_some() }
+
+pub fn Head.load(mut t: Tzf) -> Head fails { TzfError } {
+    Head {
+        e: Linear.from(t.take("eou_head.e.0.weight")?, t.take("eou_head.e.0.bias")?),
+        pos: t.take("eou_head.pos")?.data,
+        att: Linear.from(t.take("eou_head.att.weight")?, t.take("eou_head.att.bias")?),
+        d: Linear.from(t.take("eou_head.d.0.weight")?, t.take("eou_head.d.0.bias")?),
+        out0: Linear.from(t.take("eou_head.out.0.weight")?, t.take("eou_head.out.0.bias")?),
+        out2: Linear.from(t.take("eou_head.out.2.weight")?, t.take("eou_head.out.2.bias")?),
+    }
+}
+
+/// erf (Abramowitz & Stegun 7.1.26), for the exact GELU the head was trained with.
+priv fn ta_erf(x: f32) -> f32 {
+    let ax = if x < 0.0 { -x } else { x }
+    let t = 1.0 / (1.0 + 0.3275911 * ax)
+    let y = 1.0 - (((((1.0614054 * t - 1.4531521) * t) + 1.4214138) * t - 0.28449674) * t + 0.2548296) * t * ta_exp(-x * x)
+    if x < 0.0 { -y } else { y }
+}
+
+priv fn gelu(mut x: Vec<f32>) {
+    for i in 0u64..x.len() { x[i] = 0.5 * x[i] * (1.0 + ta_erf(x[i] * 0.70710678)) }
+}
+
+/// P(finished) from `enc` (te frames of enc_dim, row-major) and `y`, the prediction network output.
+pub fn Head.prob(h: Head, enc: [f32], te: u64, y: [f32]) -> f32 {
+    let dim = enc.len() / te
+    let valid = std.num.max(1u64, std.num.min(te, HEAD_K))
+    let hd = h.e.n_out
+    let hs: Vec<f32> = Vec.with_capacity(valid * hd)
+    for i in 0u64..valid {
+        let row = h.e.apply(enc[(te - valid + i) * dim..(te - valid + i + 1) * dim])
+        for v in row { hs.push(v) }
+    }
+    gelu(mut hs)
+    for i in 0u64..valid {
+        let pr = (HEAD_K - valid + i) * hd
+        for j in 0u64..hd { hs[i * hd + j] = hs[i * hd + j] + h.pos[pr + j] }
+    }
+    let sc: Vec<f32> = Vec.with_capacity(valid)
+    for i in 0u64..valid { sc.push(h.att.apply(hs[i * hd..(i + 1) * hd])[0]) }
+    let m: f32 = -3.4028235e38
+    for v in sc { if v > m { m = v } }
+    let wts: Vec<f32> = Vec.with_capacity(valid)
+    let z: f32 = 0.0
+    for v in sc { wts.push(ta_exp(v - m)) }
+    for w in wts { z += w }
+    let x: Vec<f32> = Vec.filled(2 * hd, 0.0f32)
+    for i in 0u64..valid {
+        for j in 0u64..hd { x[j] = x[j] + wts[i] / z * hs[i * hd + j] }
+    }
+    for j in 0u64..hd { x[hd + j] = hs[(valid - 1) * hd + j] }
+    let dd = h.d.apply(y)
+    gelu(mut dd)
+    for v in dd { x.push(v) }
+    let o = h.out0.apply(x)
+    gelu(mut o)
+    ta_sigmoid(h.out2.apply(o)[0])
+}
+
+/// The prediction network output the head reads: after the last text tokens of `toks` (<eou> skipped).
+pub fn head_y(r: Rnnt, toks: [u64]) -> Vec<f32> {
+    let ctx: Vec<u64> = Vec.filled(r.context, 0u64)
+    for t in toks { if t != 12 { ctx.push(t) } }
+    r.decoder_y(ctx)
+}
