@@ -139,6 +139,7 @@ void tb_release(uint64_t h) { if (h) { id o = (__bridge_transfer id)(void *)(uin
 #import <AVFoundation/AVFoundation.h>
 #include <os/lock.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 
 static AVAudioEngine *tb_mic_engine;
 static AVAudioConverter *tb_mic_conv;
@@ -202,6 +203,12 @@ int32_t tb_mic_start(void) {
         if (![tb_mic_engine startAndReturnError:&err]) return tb_fail_ns(err, "cannot start the microphone");
         return 0;
     }
+}
+
+uint64_t tb_term_cols(void) {
+    struct winsize w;
+    if (ioctl(2, TIOCGWINSZ, &w) == 0 && w.ws_col > 0) return w.ws_col;
+    return 80;
 }
 
 uint64_t tb_mic_name(uint8_t *dst, size_t len) {

@@ -23,6 +23,7 @@ pub shareable extern service GpuSys {
     priv fn tb_mic_read(mut dst: [u8]) -> u64 = "tb_mic_read";
     priv fn tb_mic_stop() -> i32 = "tb_mic_stop";
     priv fn tb_mic_name(mut dst: [u8]) -> u64 = "tb_mic_name";
+    priv fn tb_term_cols() -> u64 = "tb_term_cols";
 }
 
 pub struct GpuError { pub message: str }
@@ -589,6 +590,9 @@ pub fn mic_read() -> Option<Vec<f32>> needs { GpuSys } {
 }
 
 pub fn mic_stop() needs { GpuSys } { let _ = GpuSys.tb_mic_stop() }
+
+/// Columns of the terminal stderr writes to (80 if unknown).
+pub fn term_cols() -> u64 needs { GpuSys } { GpuSys.tb_term_cols() }
 
 /// The input the microphone reads, with its sample rate and channels.
 pub fn mic_name() -> str needs { GpuSys } {

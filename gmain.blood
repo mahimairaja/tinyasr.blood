@@ -595,7 +595,7 @@ priv fn cmd_live(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sy
 }
 
 /// What the live session has to show: frozen lines out, the open text as the terminal's last line.
-priv fn live_show(mut s: Live, events: bool, tty: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn live_show(mut s: Live, events: bool, tty: bool) needs { std.sys.Stdio, GpuSys } fails { std.sys.IoError } {
     let out = ""
     for c in s.commits {
         if events { out.push("C ") }
@@ -609,8 +609,10 @@ priv fn live_show(mut s: Live, events: bool, tty: bool) needs { std.sys.Stdio } 
         s.partial_new = false
         if events { std.sys.Stdio.write_out(std.bytes.of_str("P ${s.partial}\n"))? }
         else if tty {
+            // one terminal row only: a wrapped line would not be cleared by the next redraw
+            let w = std.num.max(term_cols(), 8u64) - 1
             let p = s.partial.clone()
-            if p.len() > 160 { p = "...${p[p.len() - 157..p.len()]}" }
+            if p.len() > w { let k = std.text.floor_char_boundary(p, p.len() - (w - 3)); p = "...${p[k..p.len()]}" }
             std.sys.Stdio.write_err_bytes(std.bytes.of_str("\r\u{1b}[K\u{1b}[2m${p}\u{1b}[0m"))?
         }
     }
