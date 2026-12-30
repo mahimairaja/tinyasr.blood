@@ -1,0 +1,19 @@
+namespace ta
+
+pub fn read_f32s(b: [u8]) -> Vec<f32> {
+    let n = b.len() / 4
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for i in 0u64..n { v.push(std.f32.from_bits(std.bytes.load_u32_le(b, 4 * i))) }
+    v
+}
+
+pub fn put_f32s(mut b: Vec<u8>, v: [f32]) {
+    for x in v {
+        let u = x.to_bits()
+        b.push((u & 255u32).to_u8())
+        b.push(((u >> 8) & 255u32).to_u8())
+        b.push(((u >> 16) & 255u32).to_u8())
+        b.push(((u >> 24) & 255u32).to_u8())
+    }
+}
+

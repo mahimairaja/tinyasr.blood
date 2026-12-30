@@ -1,0 +1,182 @@
+/// Kaldi log-mel filterbank as tinyasr computes it (src/fbank.rs): 25 ms povey window every 10 ms, DC offset removed,
+/// pre-emphasis 0.97, 512-point power spectrum, 80 mel bins between 20 Hz and 7600 Hz, no dither, snip_edges = false
+/// (frame i is centred on sample 160 i + 80, samples past either end mirrored). Same operations in the same order.
+namespace ta
+
+priv const LEN: u64 = 400
+priv const SHIFT: u64 = 160
+priv const HALF: u64 = 256
+
+pub struct Fbank {
+    pub window: Vec<f32>
+    /// mel bin b: first FFT bin and its weights
+    pub first: Vec<u64>
+    pub mw: Vec<Vec<f32>>
+    pub twc: Vec<f32>
+    pub tws: Vec<f32>
+}
+
+priv fn mel_scale(f: f64) -> f64 { 1127.0 * std.f64.ln(1.0 + f / 700.0) }
+
+pub fn Fbank.new() -> Fbank {
+    let pi: f64 = 3.141592653589793
+    let window: Vec<f32> = []
+    for i in 0u64..LEN {
+        let c = std.f64.cos(2.0 * pi * i.to_f64() / (LEN - 1).to_f64())
+        window.push(std.f64.pow(0.5 - 0.5 * c, 0.85).to_f32())
+    }
+    let lo = mel_scale(20.0)
+    let hi = mel_scale(8000.0 - 400.0)
+    let delta = (hi - lo) / 81.0
+    let first: Vec<u64> = []
+    let mw: Vec<Vec<f32>> = []
+    for b in 0u64..80 {
+        let l = lo + b.to_f64() * delta
+        let c = lo + (b + 1).to_f64() * delta
+        let r = lo + (b + 2).to_f64() * delta
+        let f0: u64 = 1000000
+        let w: Vec<f32> = []
+        for i in 0u64..HALF {
+            let m = mel_scale(i.to_f64() * 16000.0 / 512.0)
+            if m > l && m < r {
+                if f0 == 1000000 { f0 = i }
+                w.push((if m <= c { (m - l) / (c - l) } else { (r - m) / (r - c) }).to_f32())
+            }
+        }
+        first.push(f0)
+        mw.push(w)
+    }
+    let twc: Vec<f32> = []
+    let tws: Vec<f32> = []
+    for k in 0u64..HALF {
+        let a = -2.0 * pi * k.to_f64() / 512.0
+        twc.push(std.f64.cos(a).to_f32())
+        tws.push(std.f64.sin(a).to_f32())
+    }
+    Fbank { window: window, first: first, mw: mw, twc: twc, tws: tws }
+}
+
+/// Frames for `n` samples.
+pub fn fbank_frames(n: u64) -> u64 { (n + SHIFT / 2) / SHIFT }
+
+/// In-place radix-2 FFT of length 256 with the even twiddles.
+priv fn Fbank.fft(fb: Fbank, mut re: Vec<f32>, mut im: Vec<f32>) {
+    let j: u64 = 0
+    for i in 1u64..HALF {
+        let bit: u64 = HALF >> 1
+        while (j & bit) != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j | bit
+        if i < j {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+    let len: u64 = 2
+    while len <= HALF {
+        let step = 512 / len
+        let s: u64 = 0
+        while s < HALF {
+            for k in 0u64..len / 2 {
+                let c = fb.twc[k * step]
+                let d = fb.tws[k * step]
+                let a = s + k
+                let b = s + k + len / 2
+                let xr = re[b] * c - im[b] * d
+                let xi = re[b] * d + im[b] * c
+                re[b] = re[a] - xr
+                im[b] = im[a] - xi
+                re[a] = re[a] + xr
+                im[a] = im[a] + xi
+            }
+            s += len
+        }
+        len = len << 1
+    }
+}
+
+/// Frame `i` of `x` (80 values appended to `out`).
+pub fn Fbank.frame(fb: Fbank, x: [f32], i: u64, mut out: Vec<f32>) {
+    let n = x.len().to_i64()
+    let start = (i * SHIFT).to_i64() + 80 - 200
+    let w: Vec<f32> = Vec.with_capacity(LEN)
+    for jj in 0u64..LEN {
+        let s = start + jj.to_i64()
+        while s < 0 || s >= n {
+            s = if s < 0 { -s - 1 } else { 2 * n - 1 - s }
+        }
+        w.push(x[s.to_u64()])
+    }
+    let sum: f32 = 0.0
+    for v in w { sum += v }
+    let mean = sum / 400.0
+    for jj in 0u64..LEN { w[jj] = w[jj] - mean }
+    for q in 1u64..LEN {
+        let jj = LEN - q
+        w[jj] = w[jj] - 0.97 * w[jj - 1]
+    }
+    w[0] = w[0] - 0.97 * w[0]
+    let re: Vec<f32> = Vec.filled(HALF, 0.0)
+    let im: Vec<f32> = Vec.filled(HALF, 0.0)
+    for k in 0u64..LEN / 2 {
+        re[k] = w[2 * k] * fb.window[2 * k]
+        im[k] = w[2 * k + 1] * fb.window[2 * k + 1]
+    }
+    fb.fft(mut re, mut im)
+    let pow: Vec<f32> = Vec.filled(HALF, 0.0)
+    let x0 = re[0] + im[0]
+    pow[0] = x0 * x0
+    for k in 1u64..HALF / 2 {
+        let nk = HALF - k
+        let zr = re[k]
+        let zi = im[k]
+        let znr = re[nk]
+        let zni = im[nk]
+        let er = 0.5 * (zr + znr)
+        let ei = 0.5 * (zi - zni)
+        let or = 0.5 * (zi + zni)
+        let oi = 0.5 * (znr - zr)
+        let c = fb.twc[k]
+        let s = fb.tws[k]
+        let tr = or * c - oi * s
+        let ti = or * s + oi * c
+        let ar = er + tr
+        let ai = ei + ti
+        let br = er - tr
+        let bi = ti - ei
+        pow[k] = ar * ar + ai * ai
+        pow[nk] = br * br + bi * bi
+    }
+    let q = HALF / 2
+    pow[q] = re[q] * re[q] + im[q] * im[q]
+    for b in 0u64..80 {
+        let e: f32 = 0.0
+        let f0 = fb.first[b]
+        let ws = fb.mw[b]
+        for k in 0u64..ws.len() { e += ws[k] * pow[f0 + k] }
+        out.push(std.f32.ln(std.f32.max(e, std.f32.EPSILON)))
+    }
+}
+
+/// All frames of `x` (frames x 80), blocks of 64 frames in parallel.
+pub fn Fbank.all(fb: Fbank, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let t = fbank_frames(x.len())
+    let nb = (t + 63) / 64
+    let blocks: Vec<u64> = []
+    for b in 0u64..nb { blocks.push(b) }
+    let parts = std.tasks.par_map(blocks, |b| {
+        let out: Vec<f32> = Vec.with_capacity(64 * 80)
+        let e = std.num.min(t, (b + 1) * 64)
+        for i in b * 64..e { fb.frame(x, i, mut out) }
+        out
+    })
+    let y: Vec<f32> = Vec.with_capacity(t * 80)
+    for p in parts { for v in p { y.push(v) } }
+    y
+}

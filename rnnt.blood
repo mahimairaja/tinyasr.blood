@@ -1,0 +1,135 @@
+/// tinyasr's stateless RNN-T prediction network (embedding + grouped causal conv over the last
+/// `context` tokens + ReLU) and joiner (tanh(enc_proj(e) + dec_proj(y)) -> output rows), with greedy
+/// decoding as `Model::greedy` in tinyasr's model.rs. These are the parts the fine-tune trains.
+namespace ta
+
+/// y = W x + b, W row-major [n_out][n_in].
+pub struct Linear { pub w: Vec<f32>, pub b: Vec<f32>, pub n_out: u64, pub n_in: u64 }
+
+pub fn Linear.from(move w: Tensor, move b: Tensor) -> Linear {
+    let n_out = w.dims[0]
+    let n_in = w.data.len() / n_out
+    Linear { w: w.data, b: b.data, n_out: n_out, n_in: n_in }
+}
+
+pub fn Linear.apply(l: Linear, x: [f32]) -> Vec<f32> {
+    let y: Vec<f32> = Vec.with_capacity(l.n_out)
+    for o in 0u64..l.n_out {
+        let a: f32 = l.b[o]
+        let base = o * l.n_in
+        for i in 0u64..l.n_in { a += l.w[base + i] * x[i] }
+        y.push(a)
+    }
+    y
+}
+
+pub struct Rnnt {
+    pub d: u64
+    pub context: u64
+    pub vocab: u64
+    /// Decoder embedding [vocab][d].
+    pub emb: Vec<f32>
+    /// Grouped conv weight [d][4][context] (groups of 4 channels).
+    pub conv: Vec<f32>
+    pub enc_proj: Linear
+    pub dec_proj: Linear
+    /// Output layer, all vocab rows; `ids` are the rows language 0 may emit (blank first).
+    pub out: Linear
+    pub ids: Vec<u64>
+    /// The output layer's int8 codes and per-row scales (empty if the file stores it otherwise).
+    pub out_q: Vec<u8>
+    pub out_s: Vec<f32>
+    pub dp_q: Vec<u8>
+    pub dp_s: Vec<f32>
+}
+
+pub fn Rnnt.load(mut t: Tzf) -> Rnnt fails { TzfError } {
+    let emb = t.take("decoder.embedding.weight")?
+    let conv = t.take("decoder.conv.weight")?
+    let d = emb.dims[1]
+    let vocab = emb.dims[0]
+    let context = conv.dims[2]
+    let shared = t.setting("shared", 0).to_u64()
+    let size = t.setting("lang_size", 0).to_u64()
+    let ids: Vec<u64> = []
+    for i in 0u64..(shared + size) { ids.push(i) }
+    let ow = t.take("joiner.output_linear.weight")?
+    let dpw = t.take("joiner.decoder_proj.weight")?
+    let dq = dpw.codes.clone()
+    let dsc = dpw.scales.clone()
+    let oq = ow.codes.clone()
+    let os = ow.scales.clone()
+    Rnnt {
+        d: d,
+        context: context,
+        vocab: vocab,
+        emb: emb.data,
+        conv: conv.data,
+        enc_proj: Linear.from(t.take("joiner.encoder_proj.weight")?, t.take("joiner.encoder_proj.bias")?),
+        dec_proj: Linear.from(dpw, t.take("joiner.decoder_proj.bias")?),
+        dp_q: dq,
+        dp_s: dsc,
+        out: Linear.from(ow, t.take("joiner.output_linear.bias")?),
+        out_q: oq,
+        out_s: os,
+        ids: ids,
+    }
+}
+
+/// Prediction network output (d values) for the last `context` tokens of `ctx`.
+pub fn Rnnt.decoder_y(r: Rnnt, ctx: [u64]) -> Vec<f32> {
+    let d = r.d
+    let c = r.context
+    let first = ctx.len() - c
+    let y: Vec<f32> = Vec.with_capacity(d)
+    for o in 0u64..d {
+        let g = o / 4
+        let a: f32 = 0.0
+        for i in 0u64..4 {
+            for k in 0u64..c {
+                a += r.conv[(o * 4 + i) * c + k] * r.emb[ctx[first + k] * d + g * 4 + i]
+            }
+        }
+        y.push(std.f32.max(a, 0.0))
+    }
+    y
+}
+
+/// Joiner logits over `ids` for one projected encoder frame `ep` and projected decoder output `dp`.
+pub fn Rnnt.logits(r: Rnnt, ep: [f32], dp: [f32]) -> Vec<f32> {
+    let jd = ep.len()
+    let h: Vec<f32> = Vec.with_capacity(jd)
+    for j in 0u64..jd { h.push(std.f32.tanh(ep[j] + dp[j])) }
+    let z: Vec<f32> = Vec.with_capacity(r.ids.len())
+    for id in r.ids {
+        let a: f32 = r.out.b[id]
+        let base = id * jd
+        for j in 0u64..jd { a += r.out.w[base + j] * h[j] }
+        z.push(a)
+    }
+    z
+}
+
+/// Greedy RNN-T over `t` encoder frames of `enc` (row-major [t][enc_dim]), up to 3 tokens per frame.
+pub fn Rnnt.greedy(r: Rnnt, enc: [f32], t: u64) -> Vec<u64> {
+    let ed = enc.len() / t
+    let ctx: Vec<u64> = Vec.filled(r.context, 0u64)
+    let dp = r.dec_proj.apply(r.decoder_y(ctx))
+    let toks: Vec<u64> = []
+    for i in 0u64..t {
+        let ep = r.enc_proj.apply(enc[i * ed..(i + 1) * ed])
+        for _s in 0u64..3 {
+            let z = r.logits(ep, dp)
+            let best: u64 = 0
+            for j in 1u64..z.len() {
+                if z[j] > z[best] { best = j }
+            }
+            let id = r.ids[best]
+            if id == 0 { break }
+            toks.push(id)
+            ctx.push(id)
+            dp = r.dec_proj.apply(r.decoder_y(ctx))
+        }
+    }
+    toks
+}

@@ -1,0 +1,172 @@
+/// Reader for tinyasr's `.tzf` model files (TZF1 to TZF7): settings, text settings, tensors and
+/// BPE pieces. Integer (INT4/INT8) tensors are dequantized to f32 on load, so training starts from
+/// the same weights the Rust library runs. Every length is checked against the file size.
+namespace ta
+
+/// `codes` / `scales`: the raw int8 codes and per-row scales of an 8-bit tensor with one scale a row (else empty).
+pub struct Tensor { pub dims: Vec<u64>, pub data: Vec<f32>, pub codes: Vec<u8>, pub scales: Vec<f32> }
+
+pub struct TzfError { pub message: str }
+
+pub struct Tzf {
+    pub cfg: Map<str, i64>
+    pub text: Map<str, str>
+    pub tensors: Map<str, Tensor>
+    pub pieces: Vec<str>
+}
+
+priv fn need(b: [u8], p: u64, n: u64) fails { TzfError } {
+    if p + n > b.len() { fail TzfError { message: "model file: truncated at byte $p" } }
+}
+
+priv fn rd_u8(b: [u8], mut p: u64) -> u64 fails { TzfError } {
+    need(b, p, 1)?
+    let v = b[p].to_u64()
+    p += 1
+    v
+}
+
+priv fn rd_u16(b: [u8], mut p: u64) -> u64 fails { TzfError } {
+    need(b, p, 2)?
+    let v = std.bytes.load_u16_le(b, p).to_u64()
+    p += 2
+    v
+}
+
+priv fn rd_u32(b: [u8], mut p: u64) -> u64 fails { TzfError } {
+    need(b, p, 4)?
+    let v = std.bytes.load_u32_le(b, p).to_u64()
+    p += 4
+    v
+}
+
+priv fn rd_str(b: [u8], mut p: u64) -> str fails { TzfError } {
+    let n = rd_u16(b, mut p)?
+    need(b, p, n)?
+    let s = std.text.from_utf8_slice(b[p..p + n]) catch { std.Malformed { .. } => "" }
+    p += n
+    s
+}
+
+priv fn align4(mut p: u64) {
+    p += (4 - p % 4) % 4
+}
+
+priv fn f32_at(b: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b, at)) }
+
+/// Parses the whole file. `keep` decides which tensors are dequantized and kept (the rest are skipped).
+pub fn Tzf.parse(b: [u8], keep: str -> bool) -> Tzf fails { TzfError } {
+    need(b, 0, 4)?
+    let magic = std.text.from_utf8_slice(b[0..4]) catch { std.Malformed { .. } => "" }
+    if !magic.starts_with("TZF") { fail TzfError { message: "not a tinyasr model file" } }
+    let v2 = magic != "TZF1"
+    let v3 = v2 && magic != "TZF2"
+    let p: u64 = 4
+    let cfg: Map<str, i64> = Map.new()
+    let n_cfg = rd_u32(b, mut p)?
+    for _i in 0u64..n_cfg {
+        let k = rd_str(b, mut p)?
+        let v = rd_u32(b, mut p)?
+        cfg.insert(k, v.to_u32().to_i32().to_i64())
+    }
+    let text: Map<str, str> = Map.new()
+    if v3 {
+        let n_text = rd_u32(b, mut p)?
+        for _i in 0u64..n_text {
+            let k = rd_str(b, mut p)?
+            let v = rd_str(b, mut p)?
+            text.insert(k, v)
+        }
+    }
+    let tensors: Map<str, Tensor> = Map.new()
+    let n_t = rd_u32(b, mut p)?
+    for _i in 0u64..n_t {
+        let name = rd_str(b, mut p)?
+        let integer = v2 && rd_u8(b, mut p)? == 1
+        let nd = rd_u8(b, mut p)?
+        let dims: Vec<u64> = []
+        let n: u64 = 1
+        for _d in 0u64..nd {
+            let x = rd_u32(b, mut p)?
+            dims.push(x)
+            n = n * x
+        }
+        let want = keep(name)
+        if !integer {
+            align4(mut p)
+            need(b, p, n * 4)?
+            if want {
+                let data: Vec<f32> = Vec.with_capacity(n)
+                for i in 0u64..n { data.push(f32_at(b, p + 4 * i)) }
+                tensors.insert(name, Tensor { dims: dims, data: data, codes: [], scales: [] })
+            }
+            p += n * 4
+            continue
+        }
+        let bits = rd_u8(b, mut p)?
+        let group = rd_u32(b, mut p)?
+        let st = rd_u8(b, mut p)?
+        if nd == 0 || n == 0 || group == 0 { fail TzfError { message: "model file: bad tensor $name" } }
+        align4(mut p)
+        let rows = dims[0]
+        let k = n / rows
+        let row = (k + group - 1) / group * group
+        let total = rows * row
+        let raw_len = if bits == 8 { total } else if bits == 4 { (total + 1) / 2 } else {
+            fail TzfError { message: "model file: unsupported integer width $bits" }
+        }
+        need(b, p, raw_len)?
+        let raw_off = p
+        p += raw_len
+        align4(mut p)
+        let n_scales = total / group
+        let sw: u64 = if st == 1 { 2 } else { 4 }
+        need(b, p, n_scales * sw)?
+        let scale_off = p
+        p += n_scales * sw
+        if want {
+            let data: Vec<f32> = Vec.with_capacity(n)
+            for r in 0u64..rows {
+                for c in 0u64..k {
+                    let i = r * row + c
+                    let code: i64 = if bits == 8 {
+                        b[raw_off + i].to_i8().to_i64()
+                    } else {
+                        let byte = b[raw_off + i / 2]
+                        let nib = if i % 2 == 0 { byte & 15 } else { byte >> 4 }
+                        nib.to_i64() - 8
+                    }
+                    let si = scale_off + (r * (row / group) + c / group) * sw
+                    let scale = if st == 1 {
+                        std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(b, si)))
+                    } else {
+                        f32_at(b, si)
+                    }
+                    data.push(code.to_f32() * scale)
+                }
+            }
+            let codes: Vec<u8> = []
+            let scales: Vec<f32> = []
+            if bits == 8 && row == group && st != 1 {
+                for r in 0u64..rows {
+                    for c in 0u64..k { codes.push(b[raw_off + r * row + c]) }
+                    scales.push(f32_at(b, scale_off + r * 4))
+                }
+            }
+            tensors.insert(name, Tensor { dims: dims, data: data, codes: codes, scales: scales })
+        }
+    }
+    let pieces: Vec<str> = []
+    let n_p = rd_u32(b, mut p)?
+    for _i in 0u64..n_p { pieces.push(rd_str(b, mut p)?) }
+    Tzf { cfg: cfg, text: text, tensors: tensors, pieces: pieces }
+}
+
+/// The setting `k`, or `fallback` when the file has none.
+pub fn Tzf.setting(t: Tzf, k: str, fallback: i64) -> i64 { t.cfg.lookup(k) ?? fallback }
+
+/// Moves tensor `k` out of the file (fails when it is missing).
+pub fn Tzf.take(mut t: Tzf, k: str) -> Tensor fails { TzfError } {
+    let .Some(x) = t.tensors.remove(k) else { fail TzfError { message: "model file: no tensor $k" } }
+    x
+}

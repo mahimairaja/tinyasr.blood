@@ -1,0 +1,109 @@
+/// The RNN-T decoder and joiner on the GPU: the encoder projection as one matrix multiply over every piece, then
+/// the beam search of every piece in one dispatch (kernel beam_rnnt, one threadgroup a piece).
+namespace ta
+
+pub struct GDec {
+    pub enc_proj: GLin
+    pub jw: u64
+    pub js: u64
+    pub jb: u64
+    pub ids: u64
+    pub nv: u64
+    pub emb: u64
+    pub conv: u64
+    pub dw: u64
+    pub dws: u64
+    pub db: u64
+    pub ctxn: u64
+}
+
+priv fn u32s(v: [u64]) -> Vec<f32> {
+    let o: Vec<f32> = Vec.with_capacity(v.len())
+    for x in v { o.push(std.f32.from_bits(x.to_u32())) }
+    o
+}
+
+/// int8 codes, four to a 32-bit word (as f32 bits: the buffers are f32).
+priv fn pack8(q: [u8]) -> Vec<f32> {
+    let o: Vec<f32> = Vec.with_capacity(q.len() / 4)
+    for i in 0u64..q.len() / 4 {
+        let v = q[4 * i].to_u32() | (q[4 * i + 1].to_u32() << 8) | (q[4 * i + 2].to_u32() << 16) | (q[4 * i + 3].to_u32() << 24)
+        o.push(std.f32.from_bits(v))
+    }
+    o
+}
+
+pub fn GDec.upload(mut d: Dev, r: Rnnt) -> GDec needs { GpuSys } fails { GpuError } {
+    if r.out_q.len() != r.out.n_out * 512 {
+        fail GpuError { message: "this model's joiner output layer is not stored as int8 rows (not supported yet)" }
+    }
+    if r.dp_q.len() != 512 * 512 {
+        fail GpuError { message: "this model's joiner decoder projection is not stored as int8 rows (not supported yet)" }
+    }
+    if r.d != 512 || r.enc_proj.n_out != 512 || r.dec_proj.n_out != 512 || r.dec_proj.n_in != 512 || r.context > 8 || r.ids.len() > 1088 {
+        fail GpuError { message: "this model's decoder shape is not supported (need 512-wide decoder and joiner, context <= 8)" }
+    }
+    GDec {
+        enc_proj: glin(mut d, r.enc_proj)?,
+        jw: d.put(pack8(r.out_q))?,
+        js: d.put(r.out_s)?,
+        jb: d.put(r.out.b)?,
+        ids: d.put(u32s(r.ids))?,
+        nv: r.ids.len(),
+        emb: d.put(r.emb)?,
+        conv: d.put(r.conv)?,
+        dw: d.put(pack8(r.dp_q))?,
+        dws: d.put(r.dp_s)?,
+        db: d.put(r.dec_proj.b)?,
+        ctxn: r.context,
+    }
+}
+
+/// Beam search (width `beam`, 1..4) over the encoder output of each piece: `enc` is every piece's frames
+/// one after another ([sum frames][512]), `frames[k]` piece k's count. Token ids of each piece's best hypothesis.
+pub fn GDec.search(g: GDec, mut d: Dev, enc: [f32], frames: [u64], beam: u64) -> Vec<Vec<u64>> needs { GpuSys } fails { GpuError } {
+    let np = frames.len()
+    let total: u64 = 0
+    let pcv: Vec<u64> = []
+    let maxt: u64 = 1
+    for t in frames {
+        pcv.push(total)
+        pcv.push(t)
+        total += t
+        if t > maxt { maxt = t }
+    }
+    let res: Vec<Vec<u64>> = []
+    if total == 0 {
+        for _k in 0u64..np { res.push([]) }
+        return res
+    }
+    let he = d.put(enc)?
+    let hep = d.alloc(total * 512)?
+    mm(mut d, g.enc_proj, at(he), at(hep), total, 0u32, 0u32)?
+    let maxnodes = maxt * beam + 1
+    let scr = 2 * 4 * 512 + 4 * g.nv
+    let hpc = d.put(u32s(pcv))?
+    let hscr = d.alloc(np * scr)?
+    let hnodes = d.alloc(np * maxnodes * 4)?
+    let hres = d.alloc(np * 2)?
+    d.run3("beam_rnnt", [], [at(hep), at(g.jw), at(g.jb), at(g.ids), at(g.emb), at(g.conv), at(g.dw), at(g.db), at(hpc), at(hscr), at(hnodes), at(hres), at(g.js), at(g.dws)],
+        [u(g.nv), u(beam), u(g.ctxn), u(maxnodes), u(scr)], np, 1, 1, 512)?
+    d.finish()?
+    let rv = d.download(hres, np * 2)?
+    let nv = d.download(hnodes, np * maxnodes * 4)?
+    for k in 0u64..np {
+        let head = rv[2 * k].to_bits().to_u64()
+        let len = rv[2 * k + 1].to_bits().to_u64()
+        let toks: Vec<u64> = Vec.filled(len, 0u64)
+        let base = k * maxnodes * 4
+        let at_n = head
+        let q = len
+        while q > 0 {
+            q -= 1
+            toks[q] = nv[base + at_n * 4].to_bits().to_u64()
+            at_n = nv[base + at_n * 4 + 3].to_bits().to_u64()
+        }
+        res.push(toks)
+    }
+    res
+}

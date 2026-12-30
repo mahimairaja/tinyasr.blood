@@ -1,0 +1,48 @@
+/// 16 kHz mono 16-bit PCM WAV files: the RIFF chunks are walked (fmt, then data), any others skipped.
+namespace ta
+
+pub struct WavError { pub message: str }
+
+priv fn tag_at(b: [u8], p: u64, t: str) -> bool {
+    if p + 4 > b.len() { return false }
+    for k in 0u64..4 { if b[p + k] != std.text.byte(t, k) { return false } }
+    true
+}
+
+priv fn u16_at(b: [u8], p: u64) -> u64 { b[p].to_u64() | (b[p + 1].to_u64() << 8) }
+
+/// Samples of a 16 kHz mono s16 WAV as f32 (s / 32768).
+pub fn read_wav(b: [u8]) -> Vec<f32> fails { WavError } {
+    if !tag_at(b, 0, "RIFF") || !tag_at(b, 8, "WAVE") { fail WavError { message: "not a WAV file (no RIFF/WAVE header)" } }
+    let p: u64 = 12
+    let fmt_ok = false
+    while p + 8 <= b.len() {
+        let n = std.bytes.load_u32_le(b, p + 4).to_u64()
+        let body = p + 8
+        if tag_at(b, p, "fmt ") {
+            if n < 16 || body + 16 > b.len() { fail WavError { message: "WAV fmt chunk too short" } }
+            let tag = u16_at(b, body)
+            let ch = u16_at(b, body + 2)
+            let sr = std.bytes.load_u32_le(b, body + 4).to_u64()
+            let bits = u16_at(b, body + 14)
+            if tag != 1 && tag != 65534 { fail WavError { message: "WAV is not PCM (format $tag); convert it with: ffmpeg -i IN -ar 16000 -ac 1 -c:a pcm_s16le OUT.wav" } }
+            if ch != 1 || sr != 16000 || bits != 16 {
+                fail WavError { message: "WAV is $sr Hz, $ch channel(s), $bits-bit; need 16000 Hz mono 16-bit. Convert with: ffmpeg -i IN -ar 16000 -ac 1 -c:a pcm_s16le OUT.wav" }
+            }
+            fmt_ok = true
+        } else if tag_at(b, p, "data") {
+            if !fmt_ok { fail WavError { message: "WAV data chunk before its fmt chunk" } }
+            let end = std.num.min(body + n, b.len())
+            let ns = (end - body) / 2
+            let x: Vec<f32> = Vec.with_capacity(ns)
+            for i in 0u64..ns {
+                let u = u16_at(b, body + 2 * i)
+                let s: i64 = if u >= 32768 { u.to_i64() - 65536 } else { u.to_i64() }
+                x.push(s.to_f32() / 32768.0)
+            }
+            return x
+        }
+        p = body + n + (n & 1)
+    }
+    fail WavError { message: "WAV has no data chunk" }
+}

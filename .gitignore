@@ -1,0 +1,10 @@
+# build output (the release binary lives in dist/)
+/tinyasr-blood
+/target/
+/.blood/
+# models and audio stay out of the repo
+*.tzf
+*.tzf.gz
+*.wav
+*.pcm
+.DS_Store

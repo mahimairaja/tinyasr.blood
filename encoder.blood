@@ -1,0 +1,577 @@
+/// tinyasr's Zipformer2 encoder (non-streaming, full context), ported from model.rs: front end
+/// (3 convolutions + ConvNeXt + BiasNorm), 6 stacks of Zipformer2 layers at different frame
+/// rates and widths, and the output downsample to 25 Hz. Plain CPU loops in PyTorch weight
+/// layout (int4 weights dequantized to f32 at load): the reference the Metal kernels are checked against.
+namespace ta
+
+priv fn softplus(x: f32) -> f32 { std.f32.max(x, 0.0) + std.f32.ln(1.0 + std.f32.exp(-std.f32.abs(x))) }
+
+/// softplus(v - shift) - 0.08 v - c, in place.
+priv fn swoosh(mut x: Vec<f32>, shift: f32, c: f32) {
+    for i in 0u64..x.len() {
+        let v = x[i]
+        x[i] = softplus(v - shift) - 0.08 * v - c
+    }
+}
+priv fn swoosh_l(mut x: Vec<f32>) { swoosh(mut x, 4.0, 0.035) }
+priv fn swoosh_r(mut x: Vec<f32>) { swoosh(mut x, 1.0, 0.3132617) }
+priv fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-x)) }
+
+priv fn softmax_vec(b: [f32]) -> Vec<f32> {
+    let m: f32 = std.f32.NEG_INFINITY
+    for v in b { if v > m { m = v } }
+    let s: f32 = 0.0
+    let e: Vec<f32> = []
+    for v in b {
+        let x = std.f32.exp(v - m)
+        e.push(x)
+        s += x
+    }
+    for i in 0u64..e.len() { e[i] = e[i] / s }
+    e
+}
+
+/// Rows of `x` (`rows` x l.n_in) times W^T plus bias, on all cores (blocks of 16 rows).
+pub fn Linear.rows(l: Linear, x: [f32], rows: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let nb = (rows + 15) / 16
+    let blocks: Vec<u64> = []
+    for b in 0u64..nb { blocks.push(b) }
+    let parts = std.tasks.par_map(blocks, |b| {
+        let r0 = b * 16
+        let r1 = if r0 + 16 < rows { r0 + 16 } else { rows }
+        let out: Vec<f32> = Vec.with_capacity((r1 - r0) * l.n_out)
+        for r in r0..r1 {
+            let xb = r * l.n_in
+            for o in 0u64..l.n_out {
+                let a: f32 = if l.b.len() > 0 { l.b[o] } else { 0.0 }
+                let wb = o * l.n_in
+                for i in 0u64..l.n_in { a += l.w[wb + i] * x[xb + i] }
+                out.push(a)
+            }
+        }
+        out
+    })
+    let y: Vec<f32> = Vec.with_capacity(rows * l.n_out)
+    for p in parts { for v in p { y.push(v) } }
+    y
+}
+
+/// BiasNorm: x * exp(log_scale) / rms(x - bias), per row.
+pub struct BiasNorm { pub bias: Vec<f32>, pub scale: f32 }
+
+pub fn BiasNorm.apply(n: BiasNorm, mut x: Vec<f32>) {
+    let d = n.bias.len()
+    let rows = x.len() / d
+    for r in 0u64..rows {
+        let ms: f32 = 0.0
+        for c in 0u64..d {
+            let v = x[r * d + c] - n.bias[c]
+            ms += v * v
+        }
+        let s = n.scale / std.f32.sqrt(ms / d.to_f32())
+        for c in 0u64..d { x[r * d + c] = x[r * d + c] * s }
+    }
+}
+
+/// orig + (x - orig) * scale, per channel, into x.
+priv fn bypass(orig: [f32], mut x: Vec<f32>, scale: [f32]) {
+    let d = scale.len()
+    for i in 0u64..x.len() {
+        let o = orig[i]
+        x[i] = o + (x[i] - o) * scale[i % d]
+    }
+}
+
+priv fn add_into(mut x: Vec<f32>, y: [f32]) { for i in 0u64..x.len() { x[i] += y[i] } }
+
+/// CompactRelPositionalEncoding of relative position v, into `dim` values.
+pub fn rel_pe(v: f32, dim: u64) -> Vec<f32> {
+    let cl = std.f32.sqrt(dim.to_f32())
+    let sg: f32 = if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }
+    let xc = cl * sg * (std.f32.ln(std.f32.abs(v) + cl) - std.f32.ln(cl))
+    let ls = dim.to_f32() / (2.0 * 3.14159265358979)
+    let a = std.f32.atan(xc / ls)
+    let out: Vec<f32> = Vec.filled(dim, 0.0f32)
+    for f in 0u64..(dim / 2) {
+        let ang = a * (f + 1).to_f32()
+        out[2 * f] = std.f32.cos(ang)
+        out[2 * f + 1] = std.f32.sin(ang)
+    }
+    out[dim - 1] = 1.0
+    out
+}
+
+pub struct FeedForward { pub inp: Linear, pub out: Linear }
+
+priv fn FeedForward.add_to(f: FeedForward, mut x: Vec<f32>, t: u64) needs { std.tasks.Tasks } {
+    let h = f.inp.rows(x, t)
+    swoosh_l(mut h)
+    let o = f.out.rows(h, t)
+    add_into(mut x, o)
+}
+
+pub struct AttnWeights { pub in_proj: Linear, pub pos: Linear, pub heads: u64, pub qd: u64, pub pd: u64 }
+
+/// Attention weights heads x t x t (full context, nothing masked); `pe` = encodings of relative positions -(t-1)..=t-1.
+priv fn AttnWeights.apply(a: AttnWeights, x: [f32], t: u64, pe: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let h = a.heads
+    let qd = a.qd
+    let pd = a.pd
+    let y = a.in_proj.rows(x, t)
+    let w = y.len() / t
+    let qdim = h * qd
+    let np = 2 * t - 1
+    let p = a.pos.rows(pe, np)
+    let hs: Vec<u64> = []
+    for hh in 0u64..h { hs.push(hh) }
+    let per = std.tasks.par_map(hs, |hh| {
+        let out: Vec<f32> = Vec.filled(t * t, 0.0f32)
+        for i in 0u64..t {
+            for j in 0u64..t {
+                let s: f32 = 0.0
+                for c in 0u64..qd { s += y[i * w + hh * qd + c] * y[j * w + qdim + hh * qd + c] }
+                let n = t - 1 - i + j
+                for c in 0u64..pd { s += y[i * w + 2 * qdim + hh * pd + c] * p[n * h * pd + hh * pd + c] }
+                out[i * t + j] = s
+            }
+            let m: f32 = std.f32.NEG_INFINITY
+            for j in 0u64..t { if out[i * t + j] > m { m = out[i * t + j] } }
+            let z: f32 = 0.0
+            for j in 0u64..t {
+                let e = std.f32.exp(out[i * t + j] - m)
+                out[i * t + j] = e
+                z += e
+            }
+            for j in 0u64..t { out[i * t + j] = out[i * t + j] / z }
+        }
+        out
+    })
+    let all: Vec<f32> = Vec.with_capacity(h * t * t)
+    for o in per { for v in o { all.push(v) } }
+    all
+}
+
+/// out (t x heads*d): per head, weights (t x t) times values (t x heads*d, head slice).
+priv fn weighted(wts: [f32], heads: u64, t: u64, v: [f32], d: u64) -> Vec<f32> {
+    let vd = v.len() / t
+    let out: Vec<f32> = Vec.filled(t * heads * d, 0.0f32)
+    for hh in 0u64..heads {
+        for i in 0u64..t {
+            for j in 0u64..t {
+                let wt = wts[hh * t * t + i * t + j]
+                for c in 0u64..d { out[i * heads * d + hh * d + c] += wt * v[j * vd + hh * d + c] }
+            }
+        }
+    }
+    out
+}
+
+pub struct SelfAttn { pub inp: Linear, pub out: Linear, pub heads: u64 }
+
+priv fn SelfAttn.add_to(s: SelfAttn, mut x: Vec<f32>, t: u64, wts: [f32]) needs { std.tasks.Tasks } {
+    let v = s.inp.rows(x, t)
+    let d = s.inp.n_out / s.heads
+    let o = weighted(wts, s.heads, t, v, d)
+    let y = s.out.rows(o, t)
+    add_into(mut x, y)
+}
+
+pub struct NonlinAttn { pub inp: Linear, pub out: Linear, pub hid: u64 }
+
+priv fn NonlinAttn.add_to(n: NonlinAttn, mut x: Vec<f32>, t: u64, wts: [f32]) needs { std.tasks.Tasks } {
+    let hid = n.hid
+    let z = n.inp.rows(x, t)
+    let xs: Vec<f32> = Vec.filled(t * hid, 0.0f32)
+    for i in 0u64..t {
+        for c in 0u64..hid { xs[i * hid + c] = z[i * 3 * hid + hid + c] * std.f32.tanh(z[i * 3 * hid + c]) }
+    }
+    let o = weighted(wts[0..t * t], 1, t, xs, hid)
+    for i in 0u64..t {
+        for c in 0u64..hid { o[i * hid + c] = o[i * hid + c] * z[i * 3 * hid + 2 * hid + c] }
+    }
+    let y = n.out.rows(o, t)
+    add_into(mut x, y)
+}
+
+/// Convolution module; depthwise weights in PyTorch layout: causal [dim][half], chunkwise [dim][kernel],
+/// scale [2][dim][kernel].
+pub struct ConvMod {
+    pub inp: Linear
+    pub causal_w: Vec<f32>
+    pub causal_b: Vec<f32>
+    pub chunk_w: Vec<f32>
+    pub chunk_b: Vec<f32>
+    pub scale: Vec<f32>
+    pub out: Linear
+    pub dim: u64
+    pub kernel: u64
+}
+
+priv fn ConvMod.add_to(m: ConvMod, mut x: Vec<f32>, t: u64) needs { std.tasks.Tasks } {
+    let d = m.dim
+    let k = m.kernel
+    let lp = k / 2
+    let half = lp + 1
+    let z = m.inp.rows(x, t)
+    let g: Vec<f32> = Vec.filled(t * d, 0.0f32)
+    for i in 0u64..t {
+        for c in 0u64..d { g[i * d + c] = z[i * 2 * d + c] * sigmoid(z[i * 2 * d + d + c]) }
+    }
+    let yo: Vec<f32> = Vec.filled(t * d, 0.0f32)
+    for i in 0u64..t {
+        // edge scales of the chunkwise part
+        let has_l: bool = if t < k { true } else { i < k }
+        let has_r: bool = if t < k { true } else { i >= t - k }
+        let li = i
+        let ri = if t < k { k - t + i } else if i >= t - k { i - (t - k) } else { 0u64 }
+        for c in 0u64..d {
+            // causal part over lp zeros + g: tap u reads g[i + u - lp]
+            let a: f32 = m.causal_b[c]
+            for u in 0u64..half {
+                if i + u >= lp { a += m.causal_w[c * half + u] * g[(i + u - lp) * d + c] }
+            }
+            // chunkwise part: centred kernel, zero outside
+            let b: f32 = m.chunk_b[c]
+            for u in 0u64..k {
+                if i + u >= lp && i + u - lp < t { b += m.chunk_w[c * k + u] * g[(i + u - lp) * d + c] }
+            }
+            let sc: f32 = 1.0
+            if has_l { sc += m.scale[c * k + li] }
+            if has_r { sc += m.scale[d * k + c * k + ri] }
+            yo[i * d + c] = a + b * sc
+        }
+    }
+    swoosh_r(mut yo)
+    let y = m.out.rows(yo, t)
+    add_into(mut x, y)
+}
+
+pub struct Layer {
+    pub attn: AttnWeights
+    pub ff1: FeedForward
+    pub ff2: FeedForward
+    pub ff3: FeedForward
+    pub nonlin: NonlinAttn
+    pub sa1: SelfAttn
+    pub sa2: SelfAttn
+    pub conv1: ConvMod
+    pub conv2: ConvMod
+    pub norm: BiasNorm
+    pub byp: Vec<f32>
+    pub byp_mid: Vec<f32>
+}
+
+priv fn Layer.forward(l: Layer, mut x: Vec<f32>, t: u64, pe: [f32]) needs { std.tasks.Tasks } {
+    let orig = x.clone()
+    let w = l.attn.apply(x, t, pe)
+    l.ff1.add_to(mut x, t)
+    l.nonlin.add_to(mut x, t, w)
+    l.sa1.add_to(mut x, t, w)
+    l.conv1.add_to(mut x, t)
+    l.ff2.add_to(mut x, t)
+    bypass(orig, mut x, l.byp_mid)
+    l.sa2.add_to(mut x, t, w)
+    l.conv2.add_to(mut x, t)
+    l.ff3.add_to(mut x, t)
+    l.norm.apply(mut x)
+    bypass(orig, mut x, l.byp)
+}
+
+pub struct Stack { pub layers: Vec<Layer>, pub dim: u64, pub ds: u64, pub down: Vec<f32>, pub combine: Vec<f32> }
+
+/// SimpleDownsample: weighted sum of `w.len()` consecutive rows (last row repeated as padding).
+priv fn downsample(x: [f32], t: u64, d: u64, w: [f32]) -> (Vec<f32>, u64) {
+    let ds = w.len()
+    let dt = (t + ds - 1) / ds
+    let out: Vec<f32> = Vec.filled(dt * d, 0.0f32)
+    for i in 0u64..dt {
+        for k in 0u64..ds {
+            let s0 = i * ds + k
+            let s = if s0 < t { s0 } else { t - 1 }
+            for c in 0u64..d { out[i * d + c] += w[k] * x[s * d + c] }
+        }
+    }
+    (out, dt)
+}
+
+priv fn run_layers(layers: [Layer], mut x: Vec<f32>, t: u64, pos_dim: u64) needs { std.tasks.Tasks } {
+    let np = 2 * t - 1
+    let pe: Vec<f32> = Vec.with_capacity(np * pos_dim)
+    for n in 0u64..np {
+        let v = n.to_f32() - (t - 1).to_f32()
+        for e in rel_pe(v, pos_dim) { pe.push(e) }
+    }
+    for l in layers { l.forward(mut x, t, pe) }
+}
+
+priv fn Stack.forward(s: Stack, mut x: Vec<f32>, t: u64, pos_dim: u64) needs { std.tasks.Tasks } {
+    let d = s.dim
+    if s.ds == 1 {
+        run_layers(s.layers, mut x, t, pos_dim)
+        return
+    }
+    let orig = x.clone()
+    let (y, dt) = downsample(x, t, d, s.down)
+    run_layers(s.layers, mut y, dt, pos_dim)
+    for i in 0u64..t {
+        let src = (i / s.ds) * d
+        for c in 0u64..d { x[i * d + c] = y[src + c] }
+    }
+    bypass(orig, mut x, s.combine)
+}
+
+/// Front end: Conv2dSubsampling (3 convolutions, swoosh_r) + ConvNeXt + linear + BiasNorm.
+pub struct Embed {
+    pub c0w: Vec<f32>
+    pub c0b: Vec<f32>
+    pub c1w: Vec<f32>
+    pub c1b: Vec<f32>
+    pub c2w: Vec<f32>
+    pub c2b: Vec<f32>
+    pub dw_w: Vec<f32>
+    pub dw_b: Vec<f32>
+    pub pw1: Linear
+    pub pw2: Linear
+    pub out: Linear
+    pub norm: BiasNorm
+}
+
+/// 3x3 convolution of a channels-last image (t x f x cin), PyTorch weight [cout][cin][3][3], no time
+/// padding, `pf` frequency padding, strides (st, sf), then swoosh_r.
+priv fn conv3(x: [f32], t: u64, f: u64, cin: u64, w: [f32], b: [f32], st: u64, sf: u64, pf: u64) -> (Vec<f32>, u64, u64) needs { std.tasks.Tasks } {
+    let cout = b.len()
+    let to = (t - 3) / st + 1
+    let fo = (f + 2 * pf - 3) / sf + 1
+    let rows: Vec<u64> = []
+    for i in 0u64..to { rows.push(i) }
+    let parts = std.tasks.par_map(rows, |i| {
+        let out: Vec<f32> = Vec.filled(fo * cout, 0.0f32)
+        for j in 0u64..fo {
+            for co in 0u64..cout {
+                let a: f32 = b[co]
+                for aa in 0u64..3 {
+                    let tt = i * st + aa
+                    for bb in 0u64..3 {
+                        let fp = j * sf + bb
+                        if fp < pf || fp - pf >= f { continue }
+                        let ff = fp - pf
+                        for ci in 0u64..cin {
+                            a += w[((co * cin + ci) * 3 + aa) * 3 + bb] * x[(tt * f + ff) * cin + ci]
+                        }
+                    }
+                }
+                out[j * cout + co] = a
+            }
+        }
+        out
+    })
+    let y: Vec<f32> = Vec.with_capacity(to * fo * cout)
+    for p in parts { for v in p { y.push(v) } }
+    swoosh_r(mut y)
+    (y, to, fo)
+}
+
+priv const FW: u64 = 19
+priv const C3: u64 = 128
+
+priv fn Embed.forward(e: Embed, feats: [f32], t: u64) -> (Vec<f32>, u64) needs { std.tasks.Tasks } {
+    let (x0, t0, f0) = conv3(feats, t, 80, 1, e.c0w, e.c0b, 1, 1, 1)
+    let (x1, t1, f1) = conv3(x0, t0, f0, 8, e.c1w, e.c1b, 2, 2, 0)
+    let (x2, tc, _f2) = conv3(x1, t1, f1, 32, e.c2w, e.c2b, 1, 2, 0)
+    let row = FW * C3
+    // ConvNeXt: depthwise 7x7 (zero padding 3 in time and frequency), pw1, swoosh_l, pw2, residual
+    let y: Vec<f32> = Vec.filled(tc * row, 0.0f32)
+    for i in 0u64..tc {
+        for f in 0u64..FW {
+            for c in 0u64..C3 {
+                let a: f32 = e.dw_b[c]
+                for dt in 0u64..7 {
+                    if i + dt < 3 || i + dt - 3 >= tc { continue }
+                    let ti = i + dt - 3
+                    for df in 0u64..7 {
+                        if f + df < 3 || f + df - 3 >= FW { continue }
+                        let ff = f + df - 3
+                        a += e.dw_w[c * 49 + dt * 7 + df] * x2[ti * row + ff * C3 + c]
+                    }
+                }
+                y[i * row + f * C3 + c] = a
+            }
+        }
+    }
+    let h = e.pw1.rows(y, tc * FW)
+    swoosh_l(mut h)
+    let z = e.pw2.rows(h, tc * FW)
+    add_into(mut z, x2)
+    // out linear: PyTorch input order (c, f); activations are (f, c)
+    let d0 = e.out.n_out
+    let o: Vec<f32> = Vec.filled(tc * d0, 0.0f32)
+    for i in 0u64..tc {
+        for j in 0u64..d0 {
+            let a: f32 = e.out.b[j]
+            let wb = j * row
+            for f in 0u64..FW {
+                for c in 0u64..C3 { a += e.out.w[wb + c * FW + f] * z[i * row + f * C3 + c] }
+            }
+            o[i * d0 + j] = a
+        }
+    }
+    e.norm.apply(mut o)
+    (o, tc)
+}
+
+pub struct Encoder { pub embed: Embed, pub stacks: Vec<Stack>, pub out_down: Vec<f32>, pub lang_vec: Vec<f32>, pub pos_dim: u64 }
+
+/// Full-context encoder output (25 Hz frames x 512) for fbank features (t x 80), language 0.
+pub fn Encoder.encode(m: Encoder, feats: [f32], t: u64) -> (Vec<f32>, u64) needs { std.tasks.Tasks } {
+    let (e, tc) = m.embed.forward(feats, t)
+    let d0 = m.stacks[0].dim
+    for i in 0u64..tc { for c in 0u64..d0 { e[i * d0 + c] += m.lang_vec[c] } }
+    let outs: Vec<Vec<f32>> = []
+    let cur = e
+    let cd = d0
+    for s in m.stacks {
+        if s.dim != cd {
+            let y: Vec<f32> = Vec.filled(tc * s.dim, 0.0f32)
+            let mm = if s.dim < cd { s.dim } else { cd }
+            for i in 0u64..tc { for c in 0u64..mm { y[i * s.dim + c] = cur[i * cd + c] } }
+            cur = y
+            cd = s.dim
+        }
+        s.forward(mut cur, tc, m.pos_dim)
+        outs.push(cur.clone())
+    }
+    // full-dim output: the last stack, then the extra channels of earlier, wider stacks
+    let last = m.stacks.len() - 1
+    let ps: Vec<u64> = [last]
+    let pa: Vec<u64> = [0u64]
+    let pb: Vec<u64> = [m.stacks[last].dim]
+    let od = m.stacks[last].dim
+    for k in 0u64..last {
+        let i = last - 1 - k
+        let d = m.stacks[i].dim
+        if d > od {
+            ps.push(i)
+            pa.push(od)
+            pb.push(d)
+            od = d
+        }
+    }
+    let full: Vec<f32> = Vec.filled(tc * od, 0.0f32)
+    for i in 0u64..tc {
+        let o: u64 = 0
+        for q in 0u64..ps.len() {
+            let sd = m.stacks[ps[q]].dim
+            for c in pa[q]..pb[q] {
+                full[i * od + o] = outs[ps[q]][i * sd + c]
+                o += 1
+            }
+        }
+    }
+    downsample(full, tc, od, m.out_down)
+}
+
+// ------------------------------------------------------------------------------------- loading
+
+priv fn lin(mut t: Tzf, k: str, bias: bool) -> Linear fails { TzfError } {
+    let w = t.take("$k.weight")?
+    let n_out = w.dims[0]
+    let n_in = w.data.len() / n_out
+    let b: Vec<f32> = if bias { t.take("$k.bias")?.data } else { [] }
+    Linear { w: w.data, b: b, n_out: n_out, n_in: n_in }
+}
+
+priv fn vec_of(mut t: Tzf, k: str) -> Vec<f32> fails { TzfError } { t.take(k)?.data }
+
+priv fn norm_of(mut t: Tzf, k: str) -> BiasNorm fails { TzfError } {
+    let ls = t.take("$k.log_scale")?.data
+    BiasNorm { bias: t.take("$k.bias")?.data, scale: std.f32.exp(ls[0]) }
+}
+
+priv fn ff_of(mut t: Tzf, p: str) -> FeedForward fails { TzfError } {
+    FeedForward { inp: lin(mut t, "$p.in_proj", true)?, out: lin(mut t, "$p.out_proj", true)? }
+}
+
+priv fn conv_of(mut t: Tzf, p: str, dim: u64, kernel: u64) -> ConvMod fails { TzfError } {
+    ConvMod {
+        inp: lin(mut t, "$p.in_proj", true)?,
+        causal_w: vec_of(mut t, "$p.depthwise_conv.causal_conv.weight")?,
+        causal_b: vec_of(mut t, "$p.depthwise_conv.causal_conv.bias")?,
+        chunk_w: vec_of(mut t, "$p.depthwise_conv.chunkwise_conv.weight")?,
+        chunk_b: vec_of(mut t, "$p.depthwise_conv.chunkwise_conv.bias")?,
+        scale: vec_of(mut t, "$p.depthwise_conv.chunkwise_conv_scale")?,
+        out: lin(mut t, "$p.out_proj", true)?,
+        dim: dim,
+        kernel: kernel,
+    }
+}
+
+pub fn Encoder.load(mut t: Tzf) -> Encoder fails { TzfError } {
+    let ns = t.setting("n_stacks", 0).to_u64()
+    let pos_dim = t.setting("pos_dim", 0).to_u64()
+    if ns == 0 || pos_dim == 0 { fail TzfError { message: "model file: not a Zipformer2 encoder" } }
+    let stacks: Vec<Stack> = []
+    for s in 0u64..ns {
+        let dim = t.setting("encoder_dim.$s", 0).to_u64()
+        let nl = t.setting("num_encoder_layers.$s", 0).to_u64()
+        let ds = t.setting("downsampling_factor.$s", 1).to_u64()
+        let heads = t.setting("num_heads.$s", 0).to_u64()
+        let qd = t.setting("query_head_dim.$s", 0).to_u64()
+        let pd = t.setting("pos_head_dim.$s", 0).to_u64()
+        let kernel = t.setting("cnn_module_kernel.$s", 0).to_u64()
+        let base = if ds == 1 { "encoder.encoders.$s" } else { "encoder.encoders.$s.encoder" }
+        let layers: Vec<Layer> = []
+        for l in 0u64..nl {
+            let p = "$base.layers.$l"
+            layers.push(Layer {
+                attn: AttnWeights {
+                    in_proj: lin(mut t, "$p.self_attn_weights.in_proj", true)?,
+                    pos: lin(mut t, "$p.self_attn_weights.linear_pos", false)?,
+                    heads: heads,
+                    qd: qd,
+                    pd: pd,
+                },
+                ff1: ff_of(mut t, "$p.feed_forward1")?,
+                ff2: ff_of(mut t, "$p.feed_forward2")?,
+                ff3: ff_of(mut t, "$p.feed_forward3")?,
+                nonlin: NonlinAttn {
+                    inp: lin(mut t, "$p.nonlin_attention.in_proj", true)?,
+                    out: lin(mut t, "$p.nonlin_attention.out_proj", true)?,
+                    hid: 3 * dim / 4,
+                },
+                sa1: SelfAttn { inp: lin(mut t, "$p.self_attn1.in_proj", true)?, out: lin(mut t, "$p.self_attn1.out_proj", true)?, heads: heads },
+                sa2: SelfAttn { inp: lin(mut t, "$p.self_attn2.in_proj", true)?, out: lin(mut t, "$p.self_attn2.out_proj", true)?, heads: heads },
+                conv1: conv_of(mut t, "$p.conv_module1", dim, kernel)?,
+                conv2: conv_of(mut t, "$p.conv_module2", dim, kernel)?,
+                norm: norm_of(mut t, "$p.norm")?,
+                byp: vec_of(mut t, "$p.bypass.bypass_scale")?,
+                byp_mid: vec_of(mut t, "$p.bypass_mid.bypass_scale")?,
+            })
+        }
+        let down: Vec<f32> = if ds == 1 { [] } else { softmax_vec(vec_of(mut t, "encoder.encoders.$s.downsample.bias")?) }
+        let combine: Vec<f32> = if ds == 1 { [] } else { vec_of(mut t, "encoder.encoders.$s.out_combiner.bypass_scale")? }
+        stacks.push(Stack { layers: layers, dim: dim, ds: ds, down: down, combine: combine })
+    }
+    let embed = Embed {
+        c0w: vec_of(mut t, "encoder_embed.conv.0.weight")?,
+        c0b: vec_of(mut t, "encoder_embed.conv.0.bias")?,
+        c1w: vec_of(mut t, "encoder_embed.conv.4.weight")?,
+        c1b: vec_of(mut t, "encoder_embed.conv.4.bias")?,
+        c2w: vec_of(mut t, "encoder_embed.conv.7.weight")?,
+        c2b: vec_of(mut t, "encoder_embed.conv.7.bias")?,
+        dw_w: vec_of(mut t, "encoder_embed.convnext.depthwise_conv.weight")?,
+        dw_b: vec_of(mut t, "encoder_embed.convnext.depthwise_conv.bias")?,
+        pw1: lin(mut t, "encoder_embed.convnext.pointwise_conv1", true)?,
+        pw2: lin(mut t, "encoder_embed.convnext.pointwise_conv2", true)?,
+        out: lin(mut t, "encoder_embed.out", true)?,
+        norm: norm_of(mut t, "encoder_embed.out_norm")?,
+    }
+    let d0 = stacks[0].dim
+    let le = vec_of(mut t, "lang_embed.weight")?
+    Encoder {
+        embed: embed,
+        stacks: stacks,
+        out_down: softmax_vec(vec_of(mut t, "encoder.downsample_output.bias")?),
+        lang_vec: le[0..d0].to_vec(),
+        pos_dim: pos_dim,
+    }
+}

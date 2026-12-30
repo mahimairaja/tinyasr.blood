@@ -1,0 +1,133 @@
+/// Tokens to text as tinyasr's text.rs does it: BPE pieces to words, capitals after a sentence end, quote marks
+/// balanced, a full stop at the end of the audio when the model wrote none.
+namespace ta
+
+/// The model's end-of-utterance token: not text.
+priv const EOU: u64 = 12
+
+priv fn first_char(s: str) -> u32 {
+    for c in s.chars() { return c }
+    0
+}
+
+
+/// The pieces to words: a piece starting with U+2581 starts a word, any other sticks to the word before.
+pub fn words_of(pieces: [str], toks: [u64]) -> Vec<str> {
+    let out: Vec<str> = []
+    for id in toks {
+        if id == EOU { continue }
+        let p = if id < pieces.len() { pieces[id] } else { "" }
+        if out.len() > 0 && first_char(p) != 9601u32 {
+            let k = out.len() - 1
+            let w = out[k]
+            w.push(p)
+            out[k] = w
+        } else {
+            out.push(std.text.replace(p, "\u{2581}", ""))
+        }
+    }
+    let kept: Vec<str> = []
+    for w in out { if w.len() > 0 { kept.push(w.clone()) } }
+    kept
+}
+
+/// Ends a sentence: . ? ! (and three more) before an optional closing quote.
+pub fn is_end(w: str) -> bool {
+    let cs: Vec<std.text.Char> = []
+    for c in w.chars() { cs.push(c) }
+    let n = cs.len()
+    if n > 0 && (cs[n - 1] == 34u32 || cs[n - 1] == 187u32) { n -= 1 }
+    if n == 0 { return false }
+    let c = cs[n - 1]
+    c == 46u32 || c == 63u32 || c == 33u32 || c == 8230u32 || c == 6052u32 || c == 1567u32
+}
+
+/// Without trailing , ; : and dashes.
+pub fn trim_trail(w: str) -> str {
+    let cs: Vec<std.text.Char> = []
+    for c in w.chars() { cs.push(c) }
+    let n = cs.len()
+    while n > 0 {
+        let c = cs[n - 1]
+        if c == 44u32 || c == 59u32 || c == 58u32 || c == 8212u32 || c == 8211u32 || c == 45u32 || c == 1548u32 || c == 1563u32 { n -= 1 } else { break }
+    }
+    let s = ""
+    for k in 0u64..n { std.text.push_char(mut s, cs[k]) }
+    s
+}
+
+/// The first letter in upper case (not after a digit).
+pub fn cap(w: str) -> str {
+    let s = ""
+    let done = false
+    for c in w.chars() {
+        if !done && std.text.is_alphanumeric(c) {
+            done = true
+            if std.text.is_alphabetic(c) {
+                std.text.push_char(mut s, std.text.upper_char(c))
+                continue
+            }
+        }
+        std.text.push_char(mut s, c)
+    }
+    s
+}
+
+/// Quote marks paired as tinyasr's balance_quotes does: a mark before a word opens, after it closes; unmatched
+/// marks are dropped.
+pub fn balance_quotes(ws: [str]) -> Vec<str> {
+    let lq = std.text.Char(171u32)
+    let rq = std.text.Char(187u32)
+    let out: Vec<Vec<std.text.Char>> = []
+    for w in ws {
+        let cs: Vec<std.text.Char> = []
+        for c in w.chars() { cs.push(c) }
+        let n = cs.len()
+        let f: u64 = 0
+        while f < n && !std.text.is_alphanumeric(cs[f]) { f += 1 }
+        for k in 0u64..f { if cs[k] == rq { cs[k] = lq } }
+        let b: u64 = n
+        while b > 0 && !std.text.is_alphanumeric(cs[b - 1]) { b -= 1 }
+        for k in b..n { if cs[k] == lq { cs[k] = rq } }
+        out.push(cs)
+    }
+    let open: Vec<u64> = []
+    for i in 0u64..out.len() {
+        let t: Vec<std.text.Char> = []
+        for c in out[i] {
+            if c == lq {
+                open.push(i)
+                t.push(c)
+            } else if c == rq {
+                if open.len() > 0 {
+                    let _ = open.pop() catch { _ => 0u64 }
+                    t.push(c)
+                }
+            } else {
+                t.push(c)
+            }
+        }
+        out[i] = t
+    }
+    for i in open {
+        let t = out[i]
+        let k = t.len()
+        while k > 0 {
+            if t[k - 1] == lq { break }
+            k -= 1
+        }
+        if k > 0 {
+            let u: Vec<std.text.Char> = []
+            for q in 0u64..t.len() { if q != k - 1 { u.push(t[q]) } }
+            out[i] = u
+        }
+    }
+    let res: Vec<str> = []
+    for cs in out {
+        if cs.len() == 0 { continue }
+        let s = ""
+        for c in cs { std.text.push_char(mut s, c) }
+        res.push(s)
+    }
+    res
+}

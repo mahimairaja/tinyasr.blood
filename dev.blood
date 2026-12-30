@@ -1,0 +1,533 @@
+/// A compute device: Apple Metal through metal_bridge.m, or a CPU emulator of the same kernels
+/// (kernels.metal) so the host code can be checked on Linux. Buffers are f32 arrays named by id.
+namespace ta
+
+pub shareable extern service GpuSys {
+    priv fn tb_last_error(mut buf: [u8]) -> u64 = "tb_last_error";
+    priv fn tb_device_open(mut out_dev: u64, mut out_queue: u64) -> i32 = "tb_device_open";
+    priv fn tb_device_name(dev: u64, mut buf: [u8]) -> u64 = "tb_device_name";
+    priv fn tb_buffer_new(dev: u64, len: u64, mut out_buf: u64) -> i32 = "tb_buffer_new";
+    priv fn tb_buffer_write(buf: u64, off: u64, src: [u8]) -> i32 = "tb_buffer_write";
+    priv fn tb_buffer_read(buf: u64, off: u64, mut dst: [u8]) -> i32 = "tb_buffer_read";
+    priv fn tb_library_new(dev: u64, src: [u8], mut out_lib: u64) -> i32 = "tb_library_new";
+    priv fn tb_pipeline_new(dev: u64, lib: u64, name: [u8], consts: [u32], mut out_pipe: u64) -> i32 = "tb_pipeline_new";
+    priv fn tb_cb_begin(queue: u64, mut out_cb: u64, mut out_enc: u64) -> i32 = "tb_cb_begin";
+    priv fn tb_enc_pipeline(enc: u64, pipe: u64) -> i32 = "tb_enc_pipeline";
+    priv fn tb_enc_buffer(enc: u64, index: u32, buf: u64, off: u64) -> i32 = "tb_enc_buffer";
+    priv fn tb_enc_u32s(enc: u64, index: u32, src: [u32]) -> i32 = "tb_enc_u32s";
+    priv fn tb_enc_dispatch(enc: u64, gx: u32, gy: u32, gz: u32, tx: u32, ty: u32, tz: u32) -> i32 = "tb_enc_dispatch";
+    priv fn tb_cb_commit(cb: u64, enc: u64) -> i32 = "tb_cb_commit";
+    priv fn tb_cb_wait(cb: u64, mut out_t0: u64, mut out_t1: u64) -> i32 = "tb_cb_wait";
+    priv fn tb_release(handle: u64) = "tb_release";
+}
+
+pub struct GpuError { pub message: str }
+
+/// A buffer binding: buffer id and offset in floats.
+@derive(Copy)
+pub struct Bind { pub h: u64, pub off: u64 }
+
+pub fn at(h: u64) -> Bind { Bind { h: h, off: 0 } }
+
+pub struct Dev {
+    pub emu: bool
+    pub name: str
+    priv dev: u64
+    priv queue: u64
+    priv lib: u64
+    priv bufs: Vec<u64>
+    priv store: Vec<Vec<f32>>
+    priv pipes: Map<str, u64>
+    priv cb: u64
+    priv enc: u64
+    priv open_cb: bool
+    pub gpu_ns: u64
+    pub dispatches: u64
+    pub bytes: u64
+    pub half: bool
+    pub prof: bool
+    pub prof_names: Vec<str>
+    pub prof_ns: Vec<u64>
+    pub prof_cnt: Vec<u64>
+}
+
+priv fn check(rc: i32) needs { GpuSys } fails { GpuError } {
+    if rc != 0 {
+        let raw: Vec<u8> = Vec.filled(4096, 0u8)
+        let n = GpuSys.tb_last_error(mut raw)
+        let text = std.text.from_utf8_slice(raw[0..n]) catch { _ => "unreadable Metal error" }
+        fail GpuError { message: text }
+    }
+}
+
+pub fn Dev.open(emu: bool, src: str) -> Dev needs { GpuSys } fails { GpuError } {
+    let d = Dev {
+        emu: emu, name: "cpu emulator", dev: 0, queue: 0, lib: 0, bufs: [], store: [], pipes: Map.new(),
+        cb: 0, enc: 0, open_cb: false, gpu_ns: 0, dispatches: 0, bytes: 0, half: false, prof: false, prof_names: [], prof_ns: [], prof_cnt: [],
+    }
+    if emu { return d }
+    let dev: u64 = 0
+    let queue: u64 = 0
+    check(GpuSys.tb_device_open(mut dev, mut queue))?
+    let lib: u64 = 0
+    check(GpuSys.tb_library_new(dev, std.bytes.of_str(src), mut lib))?
+    let raw: Vec<u8> = Vec.filled(256, 0u8)
+    let n = GpuSys.tb_device_name(dev, mut raw)
+    d.name = std.text.from_utf8_slice(raw[0..n]) catch { _ => "Metal device" }
+    d.dev = dev
+    d.queue = queue
+    d.lib = lib
+    d
+}
+
+/// A new zeroed buffer of `n` floats; returns its id.
+pub fn Dev.alloc(mut d: Dev, n: u64) -> u64 needs { GpuSys } fails { GpuError } {
+    if d.emu {
+        d.store.push(Vec.filled(if n > 0 { n } else { 1u64 }, 0.0f32))
+        return d.store.len() - 1
+    }
+    let raw: u64 = 0
+    d.bytes += 4 * (if n > 0 { n } else { 1u64 })
+    check(GpuSys.tb_buffer_new(d.dev, 4 * (if n > 0 { n } else { 1u64 }), mut raw))?
+    d.bufs.push(raw)
+    d.bufs.len() - 1
+}
+
+pub fn Dev.upload(mut d: Dev, h: u64, v: [f32]) needs { GpuSys } fails { GpuError } {
+    if d.emu {
+        for i in 0u64..v.len() { d.store[h][i] = v[i] }
+        return
+    }
+    let b = std.bytes.Bytes.with_capacity(4 * v.len())
+    for x in v { b.push_u32_le(x.to_bits()) }
+    check(GpuSys.tb_buffer_write(d.bufs[h], 0, b.view_of()))?
+}
+
+/// Uploads `v` into a new buffer and returns its id.
+pub fn Dev.put(mut d: Dev, v: [f32]) -> u64 needs { GpuSys } fails { GpuError } {
+    let h = d.alloc(v.len())?
+    if v.len() > 0 { d.upload(h, v)? }
+    h
+}
+
+pub fn Dev.download(mut d: Dev, h: u64, n: u64) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    if d.emu { return d.store[h][0..n].to_vec() }
+    let raw: Vec<u8> = Vec.filled(4 * n, 0u8)
+    check(GpuSys.tb_buffer_read(d.bufs[h], 0, mut raw))?
+    read_f32s(raw)
+}
+
+priv fn Dev.pipe(mut d: Dev, name: str, consts: [u32]) -> u64 needs { GpuSys } fails { GpuError } {
+    let key: str = name.clone()
+    for c in consts { key.push("/$c") }
+    let found = d.pipes.lookup(key)
+    if found.is_some() { return found.unwrap_or(0u64) }
+    let raw: u64 = 0
+    check(GpuSys.tb_pipeline_new(d.dev, d.lib, std.bytes.of_str(name), consts, mut raw))?
+    d.pipes.insert(key, raw)
+    raw
+}
+
+/// Queues kernel `name` on `gx` x `gy` groups of `tx` threads. Buffers bind at 0.., params at 15.
+pub fn Dev.run(mut d: Dev, name: str, consts: [u32], binds: [Bind], params: [u32], gx: u64, gy: u64, tx: u64) needs { GpuSys } fails { GpuError } {
+    d.run3(name, consts, binds, params, gx, gy, 1, tx)?
+}
+
+/// As run, on gx x gy x gz groups.
+pub fn Dev.run3(mut d: Dev, name: str, consts: [u32], binds: [Bind], params: [u32], gx: u64, gy: u64, gz: u64, tx: u64) needs { GpuSys } fails { GpuError } {
+    d.dispatches += 1
+    if d.emu {
+        emu_run(mut d.store, name, consts, binds, params, gx, tx)
+        return
+    }
+    let p = d.pipe(name, consts)?
+    if !d.open_cb {
+        let cb: u64 = 0
+        let enc: u64 = 0
+        check(GpuSys.tb_cb_begin(d.queue, mut cb, mut enc))?
+        d.cb = cb
+        d.enc = enc
+        d.open_cb = true
+    }
+    check(GpuSys.tb_enc_pipeline(d.enc, p))?
+    for i in 0u64..binds.len() { check(GpuSys.tb_enc_buffer(d.enc, i.to_u32(), d.bufs[binds[i].h], 4 * binds[i].off))? }
+    check(GpuSys.tb_enc_u32s(d.enc, 15u32, params))?
+    check(GpuSys.tb_enc_dispatch(d.enc, gx.to_u32(), gy.to_u32(), gz.to_u32(), tx.to_u32(), 1u32, 1u32))?
+    if d.prof {
+        let before = d.gpu_ns
+        d.finish()?
+        let dt = d.gpu_ns - before
+        let key: str = name.clone()
+        let np = if name == "mm" { 3u64 } else if name == "bmm" || name == "bmm16" { 3u64 } else if name == "conv3" { 4u64 } else { 0u64 }
+        for i in 0u64..std.num.min(np, params.len()) { key.push(" ${params[i]}") }
+        let k: u64 = 0
+        loop (i: u64 = 0) {
+            if i >= d.prof_names.len() { break }
+            if d.prof_names[i] == key { k = i + 1; break }
+            continue(i + 1)
+        }
+        if k == 0 {
+            d.prof_names.push(key)
+            d.prof_ns.push(dt)
+            d.prof_cnt.push(1)
+        } else {
+            d.prof_ns[k - 1] += dt
+            d.prof_cnt[k - 1] += 1
+        }
+    }
+}
+
+/// One thread per element, 256 per group.
+pub fn Dev.run1(mut d: Dev, name: str, binds: [Bind], params: [u32], n: u64) needs { GpuSys } fails { GpuError } {
+    d.run(name, [], binds, params, (n + 255) / 256, 1, 256)?
+}
+
+/// Submits the queued work and waits for it.
+pub fn Dev.finish(mut d: Dev) needs { GpuSys } fails { GpuError } {
+    if d.emu || !d.open_cb { return }
+    check(GpuSys.tb_cb_commit(d.cb, d.enc))?
+    let t0: u64 = 0
+    let t1: u64 = 0
+    d.open_cb = false
+    check(GpuSys.tb_cb_wait(d.cb, mut t0, mut t1))?
+    d.gpu_ns += t1 - t0
+}
+
+// ------------------------------------------------------------------------------------ emulator
+// Same arithmetic as kernels.metal, one kernel at a time, in plain loops.
+
+priv fn softplus_e(x: f32) -> f32 { std.f32.max(x, 0.0) + std.f32.ln(1.0 + std.f32.exp(-std.f32.abs(x))) }
+priv fn swl(x: f32) -> f32 { softplus_e(x - 4.0) - 0.08 * x - 0.035 }
+priv fn swr(x: f32) -> f32 { softplus_e(x - 1.0) - 0.08 * x - 0.3132617 }
+
+priv fn emu_run(mut st: Vec<Vec<f32>>, name: str, consts: [u32], b: [Bind], p: [u32], gx: u64, tx: u64) {
+    let n_thr = gx * tx
+    match name {
+        "mm" => {
+            let n_in = p[0].to_u64()
+            let n_out = p[1].to_u64()
+            let rows = p[2].to_u64()
+            let y = st[b[2].h].clone()
+            for r in 0u64..rows {
+                for o in 0u64..n_out {
+                    let a: f32 = 0.0
+                    for i in 0u64..n_in { a += st[b[1].h][b[1].off + r * n_in + i] * st[b[0].h][b[0].off + o * n_in + i] }
+                    if consts[0] == 1u32 { a += st[b[3].h][b[3].off + o] }
+                    if consts[1] == 1u32 { a = swl(a) }
+                    if consts[1] == 2u32 { a = swr(a) }
+                    let at = b[2].off + r * n_out + o
+                    if consts[2] == 1u32 { y[at] += a } else { y[at] = a }
+                }
+            }
+            st[b[2].h] = y
+        }
+        "bmm" => {
+            let mm_ = p[0].to_u64()
+            let nn = p[1].to_u64()
+            let kk = p[2].to_u64()
+            let lda = p[3].to_u64()
+            let ldb = p[4].to_u64()
+            let ldy = p[5].to_u64()
+            let a_zs = p[6].to_u64()
+            let b_zs = p[7].to_u64()
+            let y_zs = p[8].to_u64()
+            let pd = p[9].to_u64()
+            let ldq = p[10].to_u64()
+            let q_zs = p[11].to_u64()
+            let ldp = p[12].to_u64()
+            let p_zs = p[13].to_u64()
+            let zz = p[14].to_u64()
+            let y = st[b[2].h].clone()
+            for z in 0u64..zz {
+                for m in 0u64..mm_ {
+                    for n in 0u64..nn {
+                        let a: f32 = 0.0
+                        for k in 0u64..kk {
+                            let bv = if consts[3] == 1u32 { st[b[1].h][b[1].off + z * b_zs + n * ldb + k] } else { st[b[1].h][b[1].off + z * b_zs + k * ldb + n] }
+                            a += st[b[0].h][b[0].off + z * a_zs + m * lda + k] * bv
+                        }
+                        if consts[4] == 1u32 {
+                            for c in 0u64..pd { a += st[b[4].h][b[4].off + z * q_zs + m * ldq + c] * st[b[3].h][b[3].off + z * p_zs + (mm_ - 1 - m + n) * ldp + c] }
+                        }
+                        y[b[2].off + z * y_zs + m * ldy + n] = a
+                    }
+                }
+            }
+            st[b[2].h] = y
+        }
+        "attn_scores" => {
+            let t = p[0].to_u64()
+            let hh = p[1].to_u64()
+            let qd = p[2].to_u64()
+            let pd = p[3].to_u64()
+            let w = p[4].to_u64()
+            let s = st[b[2].h].clone()
+            for g in 0u64..n_thr {
+                if g >= hh * t * t { continue }
+                let j = g % t
+                let i = (g / t) % t
+                let h = g / (t * t)
+                let a: f32 = 0.0
+                for c in 0u64..qd { a += st[b[0].h][b[0].off + i * w + h * qd + c] * st[b[0].h][b[0].off + j * w + hh * qd + h * qd + c] }
+                for c in 0u64..pd { a += st[b[0].h][b[0].off + i * w + 2 * hh * qd + h * pd + c] * st[b[1].h][b[1].off + (t - 1 - i + j) * (hh * pd) + h * pd + c] }
+                s[b[2].off + g] = a
+            }
+            st[b[2].h] = s
+        }
+        "softmax_rows" => {
+            let t = p[0].to_u64()
+            let s = st[b[0].h].clone()
+            for row in 0u64..gx {
+                let base = b[0].off + row * t
+                let m: f32 = -1.0e30
+                for j in 0u64..t { m = std.f32.max(m, s[base + j]) }
+                let z: f32 = 0.0
+                for j in 0u64..t {
+                    let e = std.f32.exp(s[base + j] - m)
+                    s[base + j] = e
+                    z += e
+                }
+                let inv = 1.0 / z
+                for j in 0u64..t { s[base + j] = s[base + j] * inv }
+            }
+            st[b[0].h] = s
+        }
+        "attn_apply" => {
+            let t = p[0].to_u64()
+            let hh = p[1].to_u64()
+            let d = p[2].to_u64()
+            let vd = p[3].to_u64()
+            let voff = p[4].to_u64()
+            let o = st[b[2].h].clone()
+            for g in 0u64..n_thr {
+                if g >= t * hh * d { continue }
+                let c = g % d
+                let h = (g / d) % hh
+                let i = g / (d * hh)
+                let a: f32 = 0.0
+                for j in 0u64..t { a += st[b[0].h][b[0].off + (h * t + i) * t + j] * st[b[1].h][b[1].off + voff + h * d + c + j * vd] }
+                o[b[2].off + g] = a
+            }
+            st[b[2].h] = o
+        }
+        "nl_gate" => {
+            let n = p[0].to_u64()
+            let hid = p[1].to_u64()
+            let xs = st[b[1].h].clone()
+            for g in 0u64..std.num.min(n, n_thr) {
+                let c = g % hid
+                let i = g / hid
+                xs[b[1].off + g] = st[b[0].h][b[0].off + i * 3 * hid + hid + c] * std.f32.tanh(st[b[0].h][b[0].off + i * 3 * hid + c])
+            }
+            st[b[1].h] = xs
+        }
+        "nl_mul" => {
+            let n = p[0].to_u64()
+            let hid = p[1].to_u64()
+            let o = st[b[1].h].clone()
+            for g in 0u64..std.num.min(n, n_thr) {
+                let c = g % hid
+                let i = g / hid
+                o[b[1].off + g] = o[b[1].off + g] * st[b[0].h][b[0].off + i * 3 * hid + 2 * hid + c]
+            }
+            st[b[1].h] = o
+        }
+        "glu" => {
+            let n = p[0].to_u64()
+            let d = p[1].to_u64()
+            let o = st[b[1].h].clone()
+            for g in 0u64..std.num.min(n, n_thr) {
+                let c = g % d
+                let i = g / d
+                let gate = st[b[0].h][b[0].off + i * 2 * d + d + c]
+                o[b[1].off + g] = st[b[0].h][b[0].off + i * 2 * d + c] * (1.0 / (1.0 + std.f32.exp(-gate)))
+            }
+            st[b[1].h] = o
+        }
+        "conv_dw" => {
+            let t = p[0].to_u64()
+            let d = p[1].to_u64()
+            let k = p[2].to_u64()
+            let lp = k / 2
+            let half = lp + 1
+            let yo = st[b[6].h].clone()
+            for g in 0u64..std.num.min(t * d, n_thr) {
+                let c = g % d
+                let i = g / d
+                let a: f32 = st[b[2].h][b[2].off + c]
+                for u in 0u64..half {
+                    if i + u >= lp { a += st[b[1].h][b[1].off + c * half + u] * st[b[0].h][b[0].off + (i + u - lp) * d + c] }
+                }
+                let bb: f32 = st[b[4].h][b[4].off + c]
+                for u in 0u64..k {
+                    if i + u >= lp && i + u - lp < t { bb += st[b[3].h][b[3].off + c * k + u] * st[b[0].h][b[0].off + (i + u - lp) * d + c] }
+                }
+                let has_l: bool = if t < k { true } else { i < k }
+                let has_r: bool = if t < k { true } else { i >= t - k }
+                let ri = if t < k { k - t + i } else if i >= t - k { i - (t - k) } else { 0u64 }
+                let s: f32 = 1.0
+                if has_l { s += st[b[5].h][b[5].off + c * k + i] }
+                if has_r { s += st[b[5].h][b[5].off + d * k + c * k + ri] }
+                yo[b[6].off + g] = swr(a + bb * s)
+            }
+            st[b[6].h] = yo
+        }
+        "biasnorm" => {
+            let d = p[1].to_u64()
+            let scale = std.f32.from_bits(p[2])
+            let x = st[b[0].h].clone()
+            for row in 0u64..gx {
+                let base = b[0].off + row * d
+                let ms: f32 = 0.0
+                for c in 0u64..d {
+                    let v = x[base + c] - st[b[1].h][b[1].off + c]
+                    ms += v * v
+                }
+                let s = scale / std.f32.sqrt(ms / d.to_f32())
+                for c in 0u64..d {
+                    let v = x[base + c] * s
+                    if p[3] != 0u32 {
+                        let o = st[b[2].h][b[2].off + row * d + c]
+                        v = o + (v - o) * st[b[3].h][b[3].off + c]
+                    }
+                    x[base + c] = v
+                }
+            }
+            st[b[0].h] = x
+        }
+        "bypass" => {
+            let n = p[0].to_u64()
+            let d = p[1].to_u64()
+            let x = st[b[0].h].clone()
+            for g in 0u64..std.num.min(n, n_thr) {
+                let o = st[b[1].h][b[1].off + g]
+                x[b[0].off + g] = o + (x[b[0].off + g] - o) * st[b[2].h][b[2].off + g % d]
+            }
+            st[b[0].h] = x
+        }
+        "copy_cols" => {
+            let rows = p[0].to_u64()
+            let sd = p[1].to_u64()
+            let a = p[2].to_u64()
+            let dd = p[3].to_u64()
+            let o0 = p[4].to_u64()
+            let cn = p[5].to_u64()
+            let dn = p[6].to_u64()
+            let dst = st[b[1].h].clone()
+            for g in 0u64..std.num.min(rows * dn, n_thr) {
+                let c = g % dn
+                let i = g / dn
+                dst[b[1].off + i * dd + o0 + c] = if c < cn { st[b[0].h][b[0].off + i * sd + a + c] } else { 0.0f32 }
+            }
+            st[b[1].h] = dst
+        }
+        "downsample" => {
+            let n = p[0].to_u64()
+            let d = p[1].to_u64()
+            let ds = p[2].to_u64()
+            let t = p[3].to_u64()
+            let out = st[b[2].h].clone()
+            for g in 0u64..std.num.min(n, n_thr) {
+                let c = g % d
+                let i = g / d
+                let a: f32 = 0.0
+                for q in 0u64..ds { a += st[b[1].h][b[1].off + q] * st[b[0].h][b[0].off + std.num.min(i * ds + q, t - 1) * d + c] }
+                out[b[2].off + g] = a
+            }
+            st[b[2].h] = out
+        }
+        "upsample_bypass" => {
+            let n = p[0].to_u64()
+            let d = p[1].to_u64()
+            let ds = p[2].to_u64()
+            let x = st[b[0].h].clone()
+            for g in 0u64..std.num.min(n, n_thr) {
+                let c = g % d
+                let i = g / d
+                let o = x[b[0].off + g]
+                x[b[0].off + g] = o + (st[b[1].h][b[1].off + (i / ds) * d + c] - o) * st[b[2].h][b[2].off + c]
+            }
+            st[b[0].h] = x
+        }
+        "add_row" => {
+            let n = p[0].to_u64()
+            let d = p[1].to_u64()
+            let x = st[b[0].h].clone()
+            for g in 0u64..std.num.min(n, n_thr) { x[b[0].off + g] += st[b[1].h][b[1].off + g % d] }
+            st[b[0].h] = x
+        }
+        "conv3" => {
+            let to = p[0].to_u64()
+            let fo = p[1].to_u64()
+            let cout = p[2].to_u64()
+            let cin = p[3].to_u64()
+            let f = p[4].to_u64()
+            let stt = p[5].to_u64()
+            let sf = p[6].to_u64()
+            let pf = p[7].to_u64()
+            let y = st[b[3].h].clone()
+            for g in 0u64..std.num.min(to * fo * cout, n_thr) {
+                let co = g % cout
+                let j = (g / cout) % fo
+                let i = g / (cout * fo)
+                let a: f32 = st[b[2].h][b[2].off + co]
+                for aa in 0u64..3 {
+                    let tt = i * stt + aa
+                    for bb in 0u64..3 {
+                        let fp = j * sf + bb
+                        if fp < pf || fp - pf >= f { continue }
+                        for ci in 0u64..cin {
+                            a += st[b[1].h][b[1].off + (co * cin + ci) * 9 + aa * 3 + bb] * st[b[0].h][b[0].off + (tt * f + fp - pf) * cin + ci]
+                        }
+                    }
+                }
+                y[b[3].off + g] = swr(a)
+            }
+            st[b[3].h] = y
+        }
+        "im2col3" => {
+            let to = p[0].to_u64()
+            let fo = p[1].to_u64()
+            let cin = p[2].to_u64()
+            let f = p[3].to_u64()
+            let stt = p[4].to_u64()
+            let sf = p[5].to_u64()
+            let pf = p[6].to_u64()
+            let kn = 9 * cin
+            let y = st[b[1].h].clone()
+            for g in 0u64..std.num.min(to * fo * kn, n_thr) {
+                let ci = g % cin
+                let ab = (g / cin) % 9
+                let r = g / kn
+                let j = r % fo
+                let i = r / fo
+                let tt = i * stt + ab / 3
+                let fp = j * sf + ab % 3
+                y[b[1].off + g] = if fp < pf || fp - pf >= f { 0.0 } else { st[b[0].h][b[0].off + (tt * f + fp - pf) * cin + ci] }
+            }
+            st[b[1].h] = y
+        }
+        "dw7" => {
+            let tc = p[0].to_u64()
+            let fw = p[1].to_u64()
+            let ch = p[2].to_u64()
+            let y = st[b[3].h].clone()
+            for g in 0u64..std.num.min(tc * fw * ch, n_thr) {
+                let c = g % ch
+                let f = (g / ch) % fw
+                let i = g / (ch * fw)
+                let a: f32 = st[b[2].h][b[2].off + c]
+                for dt in 0u64..7 {
+                    if i + dt < 3 || i + dt - 3 >= tc { continue }
+                    for df in 0u64..7 {
+                        if f + df < 3 || f + df - 3 >= fw { continue }
+                        a += st[b[1].h][b[1].off + c * 49 + dt * 7 + df] * st[b[0].h][b[0].off + ((i + dt - 3) * fw + f + df - 3) * ch + c]
+                    }
+                }
+                y[b[3].off + g] = a
+            }
+            st[b[3].h] = y
+        }
+        _ => {}
+    }
+}
