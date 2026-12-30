@@ -1,43 +1,75 @@
 # tinyasr.blood
 
-The same TinyASR model, run on the Mac GPU. On an M4 MacBook it transcribes
-10 minutes of speech in about 1.4 s, model load included. That is about 1.6x
-faster than TinyASR's own Rust engine on 4 threads and 4.4x faster than it on
-1 thread, and it uses about 0.6 s of CPU time instead of 8.7 s, so the CPU stays
-free for other work.
+**Turn 10 minutes of speech into text in about 1.5 seconds, on your own Mac.**
 
-> **Not a new model.** It runs
-> [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR)'s
-> published `en-es-it-pt` model file, unchanged. What is new is the engine that runs it.
-> This is an unofficial project, not made by or affiliated with the TinyASR
-> authors ([dkaraush/tinyasr](https://github.com/dkaraush/tinyasr)).
+You record a meeting, a call or a lecture, and then you wait for the transcript.
+tinyasr.blood takes that wait away. It is one small command-line tool (770 KB) and one
+model file (32 MB download). You give it a recording, it gives you the text. The
+work happens on your Mac's GPU, so there is no API key and no per-minute bill,
+and your CPU stays free for whatever else you are doing.
 
-Model card and download: [huggingface.co/mahimairaja/tinyasr.blood](https://huggingface.co/mahimairaja/tinyasr.blood)
+| 10 minutes of speech on an M4 MacBook | Time | CPU time used |
+|---|---|---|
+| **tinyasr.blood** | **about 1.5 s** | **0.6 s** |
+| TinyASR's own engine, 4 threads | about 2.3 s | 8.7 s |
+| TinyASR's own engine, 1 thread | about 6.1 s | not measured |
 
-## Quick start
+These times include loading the model.
 
-Apple Silicon Mac, macOS 15 or later, with the
-[hf CLI](https://huggingface.co/docs/huggingface_hub/guides/cli):
+Download: [huggingface.co/mahimairaja/tinyasr.blood](https://huggingface.co/mahimairaja/tinyasr.blood)
+
+## Try it
+
+You need an Apple Silicon Mac on macOS 15 or later, and the
+[hf CLI](https://huggingface.co/docs/huggingface_hub/guides/cli).
 
 ```sh
 hf download mahimairaja/tinyasr.blood --local-dir tinyasr.blood && cd tinyasr.blood
 chmod +x tinyasr-blood && xattr -c tinyasr-blood && gunzip -k en-es-it-pt.tzf.gz
-./tinyasr-blood transcribe en-es-it-pt.tzf your-audio.wav
+./tinyasr-blood transcribe en-es-it-pt.tzf your-audio.wav --time
 ```
 
-The input must be a 16 kHz, mono, 16-bit WAV. To convert anything else:
+Your recording has to be a 16 kHz, mono, 16-bit WAV. If it is anything else, convert it first:
 
 ```sh
 ffmpeg -i input.m4a -ar 16000 -ac 1 -c:a pcm_s16le your-audio.wav
 ```
 
-Add `--time` to see how long each stage took.
+This is what a real run looks like, shortened:
 
-Or use the binary in this repo's `dist/` folder (check it with
-`shasum -a 256 -c dist/tinyasr-blood.sha256`) and get the model from TinyASR's
-[models/en-es-it-pt.tzf.gz](https://huggingface.co/TelegramMessenger/TinyASR/blob/main/models/en-es-it-pt.tzf.gz).
-The Hugging Face repo above carries the same binary plus that model file, byte
-for byte, so one download is enough.
+```text
+$ ./tinyasr-blood transcribe en-es-it-pt.tzf call.wav --time
+The town library opened its doors at nine every morning, and by a quarter past
+the reading room was already half full. Students spread their notes across ...
+...
+audio 608.477 s, 31 pieces; load 0.195 s, wav+fbank 0.057 s, encoder 1.140 s (gpu),
+decoder 0.223 s, text 0.001 s, total 1.615 s
+```
+
+The `xattr -c` step is there because the tool is not notarized by Apple yet.
+
+The tool is also in this repo's `dist/` folder (check it with
+`shasum -a 256 -c dist/tinyasr-blood.sha256`).
+
+## Is it right for you?
+
+It is a good fit today if you have:
+
+- recordings that run for minutes, in English
+- an Apple Silicon Mac
+- audio you would rather not upload anywhere
+
+Please wait, or use [TinyASR](https://github.com/dkaraush/tinyasr) itself, if you need:
+
+- **Every word.** This version cuts the audio every 20 seconds, even in the middle
+  of a sentence, so words at a cut can go missing. On our 10 minute test it wrote
+  1,749 words, and TinyASR's own file mode wrote 1,797. Cutting at pauses is the
+  next thing being built.
+- **Live captions.** It reads finished files. Streaming comes after that.
+- **Short clips.** A 7 second clip takes 0.27 s here and 0.10 s with TinyASR's
+  engine, because starting the GPU costs about 0.2 s.
+- **Spanish, Italian or Portuguese.** The model knows them, but we have only tested English.
+- **Intel Macs, Linux or Windows.** Not supported.
 
 ## Build from source
 
@@ -67,43 +99,58 @@ tinyasr-blood transcribe MODEL.tzf FILE.wav [--time] [--cpu] [--batch N]
 - `--batch N` sets how many 20 s pieces go through the GPU encoder together (default 4).
 - Other WAV formats are refused with the format found and the ffmpeg command to convert.
 
-## Benchmark
+## Why it is fast
 
-Apple M4 MacBook, 16 GB. The test audio is 608 s of English speech made with
-macOS text-to-speech voices, 16 kHz mono. Same model file and same pipeline on
-both engines: 20 s pieces, beam search width 4, the same text tidy-up.
+80 to 90% of TinyASR's time goes into one part of the model, the encoder, which
+turns sound into something the rest of the model can read. TinyASR runs it on the
+CPU. We rebuilt that part for the Mac GPU, in a language called
+[Blood](https://github.com/anomalyco/blood) with Metal kernels written by hand.
 
-End to end, model load included, wall clock, 2 runs each:
+- **Encoder** (Zipformer): on the GPU, four 20 s pieces at a time.
+- **Beam search** (width 4): on the GPU, one kernel per piece.
+- **Reading the WAV, audio features and text tidy-up:** on the CPU, ported from
+  TinyASR's Rust code. They take about 0.05 s for 10 minutes of audio.
 
-| Engine | Run 1 | Run 2 | CPU time | Speed vs audio |
-|---|---|---|---|---|
-| tinyasr.blood (GPU) | 1.53 s | 1.39 s | 0.6 s | about 420x real time |
-| TinyASR Rust, 4 threads | 2.28 s | 2.25 s | 8.7 s | about 270x real time |
-| TinyASR Rust, 1 thread | 6.13 s | 6.13 s | | about 100x real time |
+## The model
 
-The two main stages on their own (same runs):
+The speech model is [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR),
+made by [dkaraush](https://github.com/dkaraush/tinyasr) and published by Telegram.
+All the credit for how well it understands speech goes there. We did not train or
+change it: the engine loads their
+[en-es-it-pt model](https://huggingface.co/TelegramMessenger/TinyASR/blob/main/models/en-es-it-pt.tzf.gz)
+exactly as published. What we built is the engine that runs it.
+
+This is an independent project. It is not made by, or affiliated with, the TinyASR authors.
+
+## Full benchmark
+
+Apple M4 MacBook, 16 GB. 608 s of English speech made with macOS text-to-speech
+voices, 16 kHz mono, not real calls. Both engines use the same model file, the
+same 20 s pieces, the same beam width and the same text tidy-up. Wall clock,
+model load included, 2 runs each:
+
+| Engine | Run 1 | Run 2 |
+|---|---|---|
+| tinyasr.blood (GPU) | 1.53 s | 1.39 s |
+| TinyASR Rust, 4 threads | 2.28 s | 2.25 s |
+| TinyASR Rust, 1 thread | 6.13 s | 6.13 s |
+
+The run shown above took 1.62 s, so expect a little movement between runs.
 
 | Stage | tinyasr.blood | Rust, 4 threads | Rust, 1 thread |
 |---|---|---|---|
-| Encoder (all 31 pieces) | 0.94 to 1.06 s | 1.80 s | 5.51 s |
-| Beam search (all 31 pieces) | 0.23 s | 0.37 to 0.39 s | 0.54 s |
-
-The rest is model load (0.17 s against 0.07 s) and reading the WAV and computing
-features (0.05 s).
+| Encoder, all 31 pieces | 0.94 to 1.06 s | 1.80 s | 5.51 s |
+| Beam search, all 31 pieces | 0.23 s | 0.37 to 0.39 s | 0.54 s |
 
 To reproduce: `scripts/bench.sh MODEL.tzf FILE.wav [path/to/transcribe20]`. The Rust
 comparison program and how to build it are in [reference/](reference/README.md).
 
-Short clips do not gain yet. A 7 s clip takes 0.27 s here against 0.10 s for Rust
-on 4 threads, because starting the GPU and loading the model costs about 0.2 s
-before any audio is touched. This engine is meant for recordings that run for
-minutes.
+Loading the model takes 0.17 s here and 0.07 s in TinyASR's engine. The first run after a download takes about 0.3 s longer, while macOS prepares the GPU code.
 
-## Accuracy
+## Does the text match TinyASR?
 
-- Audio features (80-bin log-mel fbank) match TinyASR's to within 9.5e-7.
-- 7 s clip: the transcript is identical.
-- 10 minute file: 1,749 words on both sides, and 4 of them differ:
+With the same 20 s cuts on both sides, almost word for word. The 7 second clip is
+identical. On the 10 minute file, 4 of 1,749 words differ:
 
 | TinyASR Rust | tinyasr.blood |
 |---|---|
@@ -112,70 +159,23 @@ minutes.
 | the final 10 kilometers | the final 10 km |
 | onions, carrots, and celery | onions, carrots and celery |
 
-The cause is TinyASR's CPU encoder, which rounds its activations to 8-bit
-integers inside each matrix multiply for speed. The GPU encoder keeps them as
-32-bit floats, so a few close calls go the other way. To check that the rest
-matches, I fed TinyASR's own encoder output into the GPU beam search here: the
-transcript came out identical to TinyASR's, word for word.
+TinyASR's CPU encoder rounds numbers to 8 bits to save time, and ours keeps full
+32-bit numbers, so a few close calls land differently. When we fed TinyASR's own
+encoder output into our beam search, the transcript matched word for word.
 
-## How it works
+## What is coming
 
-The engine is written in [Blood](https://github.com/anomalyco/blood), a systems
-language, with the heavy maths in Apple Metal compute kernels.
-
-- The Zipformer encoder runs on the GPU, four 20 s pieces at a time.
-- The transducer beam search runs on the GPU as one kernel per piece: decoder,
-  joiner, log-softmax and top-k for every frame, with the int8 joiner weights
-  read as the model file stores them.
-- WAV reading, fbank features and the text tidy-up (capitals, quotes, final full
-  stop) are ports of TinyASR's Rust code and run on the CPU.
-
-## Limits
-
-- Apple Silicon Macs on macOS 15 or later only. No Intel Macs, Linux or Windows.
-- 16 kHz, mono, 16-bit WAV input only.
-- File transcription only, not streaming or live microphone input.
-- Audio is cut into fixed 20 s pieces, so a word that falls on a cut can be split.
-- Short clips are slower than TinyASR's Rust engine: 0.27 s against 0.10 s for a 7 s clip.
-- The first run after a download takes about 0.3 s longer while macOS compiles
-  and caches the Metal shaders.
-- Only English has been tested. The model also covers Spanish, Italian and
-  Portuguese, which have not been tested with this engine.
-- The binary is not notarized by Apple, which is why the quick start clears its
-  download flag with `xattr -c`.
-
-## Roadmap
-
-- Port TinyASR's voice activity detection and end-of-turn detection, so audio is
-  cut at silences instead of every 20 s.
-- Streaming transcription.
-
-## Layout
-
-| File | What it is |
-|---|---|
-| `gmain.blood` | Command line, the `transcribe` pipeline and stage timings |
-| `wav.blood` | WAV reader (RIFF chunks, format checks) |
-| `fbank.blood` | 80-bin log-mel features, ported from tinyasr's `fbank.rs` |
-| `tzf.blood` | Reader for TinyASR's TZF model files |
-| `encoder.blood` | Zipformer encoder on the CPU (reference and `--cpu`) |
-| `gpu_encoder.blood` | The same encoder on the GPU |
-| `rnnt.blood`, `gdec.blood` | Transducer decoder and joiner; GPU beam search driver |
-| `text.blood` | Tokens to words, capitals, quotes, final full stop |
-| `kernels.metal` | All Metal compute kernels |
-| `kernels_embed.blood` | `kernels.metal` embedded as a string (generated) |
-| `dev.blood`, `metal_bridge.m` | Metal device, buffers and dispatch |
-| `reference/` | Rust program that runs TinyASR with the same pipeline, for comparison |
-| `scripts/bench.sh` | Reproduces the benchmark tables |
-| `dist/` | Prebuilt arm64 binary and its sha256 |
+- **v0.2:** cut at pauses instead of every 20 seconds, using TinyASR's own voice
+  and end-of-turn detection. Being built now.
+- **v0.3:** streaming transcription. Planned after v0.2.
 
 ## Credits and licenses
 
-- Model: [TelegramMessenger/TinyASR](https://huggingface.co/TelegramMessenger/TinyASR),
-  from [tinyasr](https://github.com/dkaraush/tinyasr) by dkaraush. Apache-2.0.
-  The encoder, decoder, fbank and text code here are ports of tinyasr's Rust source.
-- Training data: the TinyASR models were trained mainly on
+- **Model and original engine:** [tinyasr](https://github.com/dkaraush/tinyasr) by
+  dkaraush, Apache-2.0. Our encoder, decoder, audio features and text code are
+  ports of its Rust source.
+- **Training data behind the model:** mainly
   [YODAS v3](https://huggingface.co/datasets/espnet/yodas3) (ESPnet), CC BY 3.0.
-- Metal bridge: adapted from [whisper.blood](https://github.com/Heman10x-NGU/whisper.blood),
-  itself from [llama.blood](https://github.com/Heman10x-NGU/llama.blood), by Hemant. MIT.
-- This engine: Apache-2.0, see [LICENSE](LICENSE). Full notices are in [NOTICE](NOTICE).
+- **Metal bridge:** adapted from [whisper.blood](https://github.com/Heman10x-NGU/whisper.blood),
+  itself from [llama.blood](https://github.com/Heman10x-NGU/llama.blood), by Hemant, MIT.
+- **This engine:** Apache-2.0. Full notices are in `NOTICE`.
