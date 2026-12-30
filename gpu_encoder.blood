@@ -287,6 +287,12 @@ pub fn GEnc.encode(g: GEnc, mut d: Dev, feats: [f32], t: u64) -> (Vec<f32>, u64)
 
 /// encode for `nb` pieces of `t` frames each, feats laid out [nb][t][80]; output [nb][frames][512].
 pub fn GEnc.encode_b(g: GEnc, mut d: Dev, feats: [f32], t: u64, nb: u64) -> (Vec<f32>, u64) needs { GpuSys } fails { GpuError } {
+    let (n, dto) = g.encode_start(mut d, feats, t, nb)?
+    (d.download(g.s_res, n)?, dto)
+}
+
+/// encode_b sent to the GPU, not waited for: the output's size and frames (`encode_end` collects it).
+pub fn GEnc.encode_start(g: GEnc, mut d: Dev, feats: [f32], t: u64, nb: u64) -> (u64, u64) needs { GpuSys } fails { GpuError } {
     if t > g.max_t || t < 9 { fail GpuError { message: "piece of $t frames: need 9..${g.max_t}" } }
     if nb < 1 || nb > g.max_b { fail GpuError { message: "batch of $nb: need 1..${g.max_b}" } }
     d.upload(g.feats, feats)?
@@ -368,6 +374,10 @@ pub fn GEnc.encode_b(g: GEnc, mut d: Dev, feats: [f32], t: u64, nb: u64) -> (Vec
     for b in 0u64..nb {
         d.run1("downsample", [bo(g.s_full, b * tc * od), at(g.out_down), bo(g.s_res, b * dto * od)], [u(dto * od), u(od), u(g.out_ds), u(tc)], dto * od)?
     }
-    d.finish()?
-    (d.download(g.s_res, nb * dto * od)?, dto)
+    d.commit()?
+    (nb * dto * od, dto)
+}
+
+pub fn GEnc.encode_end(g: GEnc, mut d: Dev, n: u64) -> Vec<f32> needs { GpuSys } fails { GpuError } {
+    d.download(g.s_res, n)?
 }

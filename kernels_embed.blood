@@ -683,20 +683,15 @@ kernel void beam_rnnt(const device float *ep [[buffer(0)]], const device char *j
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < nh) lse[tid] = max(max(hmax[tid * 4], hmax[tid * 4 + 1]), max(hmax[tid * 4 + 2], hmax[tid * 4 + 3]));
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint q = tid; q < nh * nv; q += 512) ex[q] = t_exp(lg[q] - lse[q / nv]);
-        threadgroup_barrier(mem_flags::mem_device);
-        if (tid < nh) {  // their sum in order, as tinyasr sums
-            const device float *e8 = ex + tid * nv;
+        {   // the sum of exp(logit - max), 4 simdgroups a hypothesis
+            const uint h = sg / 4, part = sg % 4;
             float s = 0.0f;
-            uint k2 = 0;
-            for (; k2 + 8 <= nv; k2 += 8) {
-                const float v0 = e8[k2], v1 = e8[k2 + 1], v2 = e8[k2 + 2], v3 = e8[k2 + 3];
-                const float v4 = e8[k2 + 4], v5 = e8[k2 + 5], v6 = e8[k2 + 6], v7 = e8[k2 + 7];
-                s += v0; s += v1; s += v2; s += v3; s += v4; s += v5; s += v6; s += v7;
-            }
-            for (; k2 < nv; k2++) s += e8[k2];
-            lse[tid] = lse[tid] + precise::log(s);
+            if (h < nh) { const float mx = lse[h]; for (uint k2 = part * 32 + ln; k2 < nv; k2 += 128) s += t_exp(lg[h * nv + k2] - mx); }
+            s = simd_sum(s);
+            if (ln == 0) hmax[h * 4 + part] = s;
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < nh) lse[tid] = lse[tid] + precise::log((hmax[tid * 4] + hmax[tid * 4 + 1]) + (hmax[tid * 4 + 2] + hmax[tid * 4 + 3]));
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // ---- the best `beam` candidates: a top 4 per thread, merged across each simdgroup, then the 16 lists
         {
@@ -776,6 +771,388 @@ kernel void beam_rnnt(const device float *ep [[buffer(0)]], const device char *j
         for (uint o = 1; o < nh; o++) if (hlp[o] >= hlp[best]) best = o; // max_by: the last of equal maxima
         res[2 * pi] = hhead[best]; res[2 * pi + 1] = hlen[best];
     }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// The same beam search for one piece, a frame per two dispatches, so that the joiner logits use the whole GPU:
+// beam1_logits (many threadgroups) writes every hypothesis's logits, beam1_step (one threadgroup) does the rest of
+// the frame. The state between dispatches is in `S`. Each value is computed as in beam_rnnt, so the results are too.
+struct BState {
+    uint nh, nn, nnodes, par;
+    uint hhead[BMAX], hlen[BMAX]; float hlp[BMAX]; ulong hhash[BMAX]; uint hctx[BMAX * BCTX];
+};
+struct Beam1P { uint nv, beam, ctxn, maxnodes, scr, i, T, mode; };
+
+kernel void beam1_logits(const device float *ep [[buffer(0)]], const device char *jw [[buffer(1)]],
+                         const device float *jb [[buffer(2)]], const device uint *ids [[buffer(3)]],
+                         device float *scr [[buffer(9)]], const device float *js [[buffer(12)]],
+                         const device BState *S [[buffer(14)]], constant Beam1P &p [[buffer(15)]],
+                         uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]], uint ln [[thread_index_in_simdgroup]])
+{
+    threadgroup float hrow[BMAX * BJD];
+    const uint nv = p.nv, i = p.i, nh = S->nh;
+    const device float *dbuf = scr;
+    device float *lgd = scr + 2 * BMAX * BJD;
+    const device float *dcur = dbuf + S->par * BMAX * BJD;
+    const device float *e = ep + ulong(i) * BJD;
+    for (uint q = tid; q < nh * BJD; q += 512) hrow[q] = t_tanh(e[q % BJD] + dcur[q]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint gs = tg * 16 + sg, gstride = ntg * 16;
+    {
+            float hr[BMAX][16];
+            for (uint h = 0; h < BMAX; h++)
+                for (uint q = 0; q < 16; q++) hr[h][q] = h < nh ? hrow[h * BJD + ln * 16 + q] : 0.0f;
+            for (uint r = gs; r < nv; r += gstride) {
+                const uint row = ids[r];
+                const device char4 *w4 = (const device char4 *)(jw + ulong(row) * BJD + ln * 16);
+                const float sc = js[row];
+                float wv[16];
+                for (uint q = 0; q < 4; q++) {
+                    const char4 c = w4[q];
+                    wv[4 * q] = float(c.x) * sc; wv[4 * q + 1] = float(c.y) * sc; // the dequantized weights
+                    wv[4 * q + 2] = float(c.z) * sc; wv[4 * q + 3] = float(c.w) * sc;
+                }
+                float acc[BMAX];
+                for (uint h = 0; h < BMAX; h++) {
+                    float a = 0.0f;
+                    for (uint q = 0; q < 16; q++) a += wv[q] * hr[h][q];
+                    acc[h] = simd_sum(a);
+                }
+                if (ln == 0) {
+                    const float bb = jb[row];
+                    for (uint h = 0; h < nh; h++) lgd[h * nv + r] = acc[h] + bb;
+                }
+            }
+        }
+}
+
+kernel void beam1_step(const device float *ep [[buffer(0)]], const device char *jw [[buffer(1)]],
+                       const device float *jb [[buffer(2)]], const device uint *ids [[buffer(3)]],
+                       const device float *emb [[buffer(4)]], const device float *conv [[buffer(5)]],
+                       const device char *dw [[buffer(6)]], const device float *db [[buffer(7)]],
+                       const device uint *pc [[buffer(8)]], device float *scr [[buffer(9)]],
+                       device uint *nodes [[buffer(10)]], device uint *res [[buffer(11)]],
+                       const device float *js [[buffer(12)]], const device float *dws [[buffer(13)]],
+                       device BState *S [[buffer(14)]], constant Beam1P &p [[buffer(15)]],
+                       uint tid [[thread_index_in_threadgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]], uint ln [[thread_index_in_simdgroup]])
+{
+    threadgroup float lgt[BMAX * BLG];
+    threadgroup float hmax[BMAX * 16];
+    threadgroup float lse[BMAX];
+    threadgroup float hlp[BMAX], nlp[BMAX];
+    threadgroup uint hhead[BMAX], hlen[BMAX], nhead[BMAX], nlen[BMAX], nsrc[BMAX], npend[BMAX];
+    threadgroup ulong hhash[BMAX], nhash[BMAX];
+    threadgroup uint hctx[BMAX * BCTX], nctx[BMAX * BCTX];
+    threadgroup uint st[4];
+    threadgroup float tsc[16 * 4];
+    threadgroup uint tix[16 * 4];
+
+    const uint nv = p.nv, beam = p.beam, C = p.ctxn, i = p.i;
+    device float *dbuf = scr;
+    const device float *lgd = scr + 2 * BMAX * BJD;
+    threadgroup float *lg = lgt;
+    threadgroup float *ybuf = lgt;
+    device uint *nd = nodes;
+    const uint first = p.mode == 0;
+    uint par = first ? 0 : S->par;
+    if (tid == 0) {
+        if (first) {
+            st[0] = 0; st[1] = 1; st[2] = 0;
+            nhead[0] = NONE; nlen[0] = 0; nlp[0] = 0.0f; nsrc[0] = 0; npend[0] = 1; nhash[0] = 0;
+            for (uint k = 0; k < C; k++) nctx[k] = 0;
+        } else {
+            st[0] = S->nh; st[2] = S->nnodes;
+            for (uint o = 0; o < S->nh; o++) {
+                hhead[o] = S->hhead[o]; hlen[o] = S->hlen[o]; hlp[o] = S->hlp[o]; hhash[o] = S->hhash[o];
+                for (uint k = 0; k < C; k++) hctx[o * BCTX + k] = S->hctx[o * BCTX + k];
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!first) {
+        const uint nh = st[0];
+        for (uint q = tid; q < nh * nv; q += 512) lg[q] = lgd[q];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // ---- log-sum-exp per hypothesis: max and exps in parallel, their sum in order (as tinyasr sums)
+        {
+            const uint h = sg / 4, part = sg % 4; // 4 simdgroups a hypothesis
+            float m = -FLT_MAX;
+            if (h < nh) for (uint k2 = part * 32 + ln; k2 < nv; k2 += 128) m = max(m, lg[h * nv + k2]);
+            m = simd_max(m);
+            if (ln == 0) hmax[h * 4 + part] = m;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < nh) lse[tid] = max(max(hmax[tid * 4], hmax[tid * 4 + 1]), max(hmax[tid * 4 + 2], hmax[tid * 4 + 3]));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {   // the sum of exp(logit - max), 4 simdgroups a hypothesis
+            const uint h = sg / 4, part = sg % 4;
+            float s = 0.0f;
+            if (h < nh) { const float mx = lse[h]; for (uint k2 = part * 32 + ln; k2 < nv; k2 += 128) s += t_exp(lg[h * nv + k2] - mx); }
+            s = simd_sum(s);
+            if (ln == 0) hmax[h * 4 + part] = s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < nh) lse[tid] = lse[tid] + precise::log((hmax[tid * 4] + hmax[tid * 4 + 1]) + (hmax[tid * 4 + 2] + hmax[tid * 4 + 3]));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // ---- the best `beam` candidates: a top 4 per thread, merged across each simdgroup, then the 16 lists
+        {
+            float bs[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+            uint bi[4] = {NONE, NONE, NONE, NONE};
+            for (uint c = tid; c < nh * nv; c += 512) {
+                const uint h = c / nv;
+                const float sc2 = hlp[h] + lg[c] - lse[h];
+                if (better(sc2, c, bs[3], bi[3])) {
+                    uint pos = 3;
+                    while (pos > 0 && better(sc2, c, bs[pos - 1], bi[pos - 1])) { bs[pos] = bs[pos - 1]; bi[pos] = bi[pos - 1]; pos--; }
+                    bs[pos] = sc2; bi[pos] = c;
+                }
+            }
+            for (uint off = 16; off > 0; off >>= 1) {
+                float os[4]; uint oi[4];
+                for (uint q = 0; q < 4; q++) { os[q] = simd_shuffle_down(bs[q], off); oi[q] = simd_shuffle_down(bi[q], off); }
+                float ms[4]; uint mi[4]; uint x = 0, y = 0;
+                for (uint q = 0; q < 4; q++) {
+                    if (better(bs[x], bi[x], os[y], oi[y])) { ms[q] = bs[x]; mi[q] = bi[x]; x++; }
+                    else { ms[q] = os[y]; mi[q] = oi[y]; y++; }
+                }
+                for (uint q = 0; q < 4; q++) { bs[q] = ms[q]; bi[q] = mi[q]; }
+            }
+            if (ln == 0) for (uint q = 0; q < 4; q++) { tsc[sg * 4 + q] = bs[q]; tix[sg * 4 + q] = bi[q]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float bs[BMAX]; uint bi[BMAX]; uint n = 0;
+            for (uint t = 0; t < 16; t++) {
+                for (uint q = 0; q < 4; q++) {
+                    const float s2 = tsc[t * 4 + q]; const uint c = tix[t * 4 + q];
+                    if (c == NONE) break;
+                    if (n < beam || better(s2, c, bs[n - 1], bi[n - 1])) {
+                        uint pos = n < beam ? n : beam - 1;
+                        while (pos > 0 && better(s2, c, bs[pos - 1], bi[pos - 1])) { bs[pos] = bs[pos - 1]; bi[pos] = bi[pos - 1]; pos--; }
+                        bs[pos] = s2; bi[pos] = c;
+                        if (n < beam) n++;
+                    } else break; // this list is sorted: the rest are worse
+                }
+            }
+            // ---- the next hypotheses, in candidate order; equal token sequences merged
+            uint m = 0, nodes_used = st[2];
+            for (uint q = 0; q < n; q++) {
+                const uint c = bi[q], h = c / nv, k = c % nv, id = ids[k];
+                uint head = hhead[h], len = hlen[h], pend = 0;
+                ulong hs = hhash[h];
+                if (id != 0) {
+                    const uint nn2 = nodes_used++;
+                    nd[nn2 * 4] = id; nd[nn2 * 4 + 1] = i;
+                    nd[nn2 * 4 + 2] = as_type<uint>(lg[c] - lse[h]); nd[nn2 * 4 + 3] = head;
+                    head = nn2; len++; pend = 1;
+                    hs = hs * 0x100000001b3ul + ulong(id + 1);
+                }
+                // the same token sequence: equal length and 64-bit hash
+                int found = -1;
+                for (uint o = 0; o < m && found < 0; o++)
+                    if (nlen[o] == len && nhash[o] == hs) found = int(o);
+                if (found >= 0) {
+                    const float x = nlp[found], y = bs[q];
+                    const float hi = max(x, y), lo = min(x, y);
+                    nlp[found] = hi + precise::log(1.0f + t_exp(lo - hi));
+                } else {
+                    nhead[m] = head; nlen[m] = len; nlp[m] = bs[q]; nsrc[m] = h; npend[m] = pend; nhash[m] = hs;
+                    for (uint kk = 0; kk < C; kk++)
+                        nctx[m * BCTX + kk] = pend ? (kk + 1 < C ? hctx[h * BCTX + kk + 1] : id) : hctx[h * BCTX + kk];
+                    m++;
+                }
+            }
+            st[1] = m; st[2] = nodes_used;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    {
+        const uint nn = st[1];
+        device float *dcur = dbuf + par * BMAX * BJD;
+        device float *dnxt = dbuf + (first ? 0 : (par ^ 1)) * BMAX * BJD;
+        for (uint e = tid; e < nn * BJD; e += 512) {
+            const uint o = e / BJD, j = e % BJD;
+            if (npend[o]) {
+                const uint g = j / 4;
+                const uint c0 = C; // last C tokens
+                float a = 0.0f;
+                for (uint q = 0; q < 4; q++)
+                    for (uint k = 0; k < c0; k++)
+                        a += conv[(j * 4 + q) * C + k] * emb[ulong(nctx[o * BCTX + k]) * BJD + g * 4 + q];
+                ybuf[e] = max(a, 0.0f);
+            } else {
+                dnxt[e] = dcur[nsrc[o] * BJD + j];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        {   // decoder_proj: one simdgroup per output row, every pending hypothesis; lane ln holds j = 16 ln ..
+            float yv[BMAX][16];
+            for (uint o = 0; o < BMAX; o++)
+                for (uint q = 0; q < 16; q++) yv[o][q] = (o < nn && npend[o]) ? ybuf[o * BJD + ln * 16 + q] : 0.0f;
+            for (uint r = sg; r < BJD; r += 16) {
+                const device char4 *w4 = (const device char4 *)(dw + ulong(r) * BJD + ln * 16);
+                const float sc = dws[r];
+                float wv[16];
+                for (uint q = 0; q < 4; q++) {
+                    const char4 c = w4[q];
+                    wv[4 * q] = float(c.x) * sc; wv[4 * q + 1] = float(c.y) * sc;
+                    wv[4 * q + 2] = float(c.z) * sc; wv[4 * q + 3] = float(c.w) * sc;
+                }
+                for (uint o = 0; o < nn; o++) {
+                    if (!npend[o]) continue;
+                    float a = 0.0f;
+                    for (uint q = 0; q < 16; q++) a += wv[q] * yv[o][q];
+                    a = simd_sum(a);
+                    if (ln == 0) dnxt[o * BJD + r] = a + db[r];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        if (tid == 0) {
+            for (uint o = 0; o < nn; o++) {
+                hhead[o] = nhead[o]; hlen[o] = nlen[o]; hlp[o] = nlp[o]; hhash[o] = nhash[o];
+                for (uint k = 0; k < C; k++) hctx[o * BCTX + k] = nctx[o * BCTX + k];
+            }
+            st[0] = nn;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        if (!first) par ^= 1;
+    }
+    if (tid == 0) {
+        const uint nh = st[0];
+        S->nh = nh; S->nnodes = st[2]; S->par = par;
+        for (uint o = 0; o < nh; o++) {
+            S->hhead[o] = hhead[o]; S->hlen[o] = hlen[o]; S->hlp[o] = hlp[o]; S->hhash[o] = hhash[o];
+            for (uint k = 0; k < C; k++) S->hctx[o * BCTX + k] = hctx[o * BCTX + k];
+        }
+        if (first ? p.T == 0 : i + 1 == p.T) {
+            uint best = 0;
+            for (uint o = 1; o < nh; o++) if (hlp[o] >= hlp[best]) best = o; // max_by: the last of equal maxima
+            res[0] = hhead[best]; res[1] = hlen[best];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Greedy RNN-T (tinyasr's Model::greedy), one threadgroup per piece, 512 threads: up to 3 tokens a frame, the
+// first of equal best logits. The decoder and joiner as in beam_rnnt, for one hypothesis. Writes per piece, at
+// out[pc[3 pi + 2]]: the count, then (id, frame) pairs.
+struct GreedyP { uint nv, ctxn; };
+
+kernel void greedy_rnnt(const device float *ep [[buffer(0)]], const device char *jw [[buffer(1)]],
+                        const device float *jb [[buffer(2)]], const device uint *ids [[buffer(3)]],
+                        const device float *emb [[buffer(4)]], const device float *conv [[buffer(5)]],
+                        const device char *dw [[buffer(6)]], const device float *db [[buffer(7)]],
+                        const device uint *pc [[buffer(8)]], device uint *outv [[buffer(9)]],
+                        const device float *js [[buffer(10)]], const device float *dws [[buffer(11)]],
+                        constant GreedyP &p [[buffer(15)]],
+                        uint pi [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]], uint ln [[thread_index_in_simdgroup]])
+{
+    threadgroup float hrow[BJD];
+    threadgroup float ybuf[BJD];
+    threadgroup float dp[BJD];
+    threadgroup float lg[BLG];
+    threadgroup uint ctx[BCTX];
+    threadgroup float bv[16];
+    threadgroup uint bix[16];
+    threadgroup uint st[2]; // best row, tokens written
+
+    const uint row0 = pc[3 * pi], T = pc[3 * pi + 1], o0 = pc[3 * pi + 2];
+    const uint nv = p.nv, C = p.ctxn;
+    if (tid == 0) { for (uint k = 0; k < C; k++) ctx[k] = 0; st[1] = 0; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint i = 0, s = 0;
+    bool pend = true;
+    while (true) {
+        if (pend) {
+            for (uint j = tid; j < BJD; j += 512) {
+                const uint g = j / 4;
+                float a = 0.0f;
+                for (uint q = 0; q < 4; q++)
+                    for (uint k = 0; k < C; k++)
+                        a += conv[(j * 4 + q) * C + k] * emb[ulong(ctx[k]) * BJD + g * 4 + q];
+                ybuf[j] = max(a, 0.0f);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float yv[16];
+            for (uint q = 0; q < 16; q++) yv[q] = ybuf[ln * 16 + q];
+            for (uint r = sg; r < BJD; r += 16) {
+                const device char4 *w4 = (const device char4 *)(dw + ulong(r) * BJD + ln * 16);
+                const float sc = dws[r];
+                float wv[16];
+                for (uint q = 0; q < 4; q++) {
+                    const char4 c = w4[q];
+                    wv[4 * q] = float(c.x) * sc; wv[4 * q + 1] = float(c.y) * sc;
+                    wv[4 * q + 2] = float(c.z) * sc; wv[4 * q + 3] = float(c.w) * sc;
+                }
+                float a = 0.0f;
+                for (uint q = 0; q < 16; q++) a += wv[q] * yv[q];
+                a = simd_sum(a);
+                if (ln == 0) dp[r] = a + db[r];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            pend = false;
+        }
+        if (i >= T) break;
+        const device float *e = ep + ulong(row0 + i) * BJD;
+        for (uint q = tid; q < BJD; q += 512) hrow[q] = t_tanh(e[q] + dp[q]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float hr[16];
+        for (uint q = 0; q < 16; q++) hr[q] = hrow[ln * 16 + q];
+        for (uint r = sg; r < nv; r += 16) {
+            const uint row = ids[r];
+            const device char4 *w4 = (const device char4 *)(jw + ulong(row) * BJD + ln * 16);
+            const float sc = js[row];
+            float wv[16];
+            for (uint q = 0; q < 4; q++) {
+                const char4 c = w4[q];
+                wv[4 * q] = float(c.x) * sc; wv[4 * q + 1] = float(c.y) * sc;
+                wv[4 * q + 2] = float(c.z) * sc; wv[4 * q + 3] = float(c.w) * sc;
+            }
+            float a = 0.0f;
+            for (uint q = 0; q < 16; q++) a += wv[q] * hr[q];
+            a = simd_sum(a);
+            if (ln == 0) lg[r] = a + jb[row];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            float b = -INFINITY; uint bi = NONE;
+            for (uint r = tid; r < nv; r += 512) if (lg[r] > b) { b = lg[r]; bi = r; }
+            for (uint off = 16; off > 0; off >>= 1) {
+                const float ob = simd_shuffle_down(b, off); const uint oi = simd_shuffle_down(bi, off);
+                if (better(ob, oi, b, bi)) { b = ob; bi = oi; }
+            }
+            if (ln == 0) { bv[sg] = b; bix[sg] = bi; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float b = bv[0]; uint bi = bix[0];
+            for (uint t = 1; t < 16; t++) if (better(bv[t], bix[t], b, bi)) { b = bv[t]; bi = bix[t]; }
+            st[0] = bi;
+            const uint id = ids[bi];
+            if (id != 0) {
+                const uint n = st[1];
+                outv[o0 + 1 + 2 * n] = id; outv[o0 + 2 + 2 * n] = i;
+                st[1] = n + 1;
+                for (uint k = 0; k + 1 < C; k++) ctx[k] = ctx[k + 1];
+                ctx[C - 1] = id;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (ids[st[0]] != 0) {
+            pend = true;
+            s++;
+            if (s == 3) { i++; s = 0; }
+        } else {
+            i++; s = 0;
+        }
+    }
+    if (tid == 0) outv[o0] = st[1];
 }
 "###
 }

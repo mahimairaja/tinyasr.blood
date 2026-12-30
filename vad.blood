@@ -368,3 +368,46 @@ pub fn Vad.probs(v: Vad, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
     }
     out
 }
+
+/// The VAD run a piece at a time over a recording: probabilities so far and the speech flags of the 40 ms frames
+/// they settle (p > on starts speech, p <= off ends it).
+pub struct VadStream { pub st: VadState, pub probs: Vec<f32>, pub vf: Vec<bool>, pub inn: bool, pub c: u64, pub on: f32, pub off: f32, pub frames: u64 }
+
+pub fn VadStream.new(frames: u64, on: f32, off: f32) -> VadStream {
+    VadStream { st: VadState.new(), probs: [], vf: [], inn: false, c: 0, on: on, off: off, frames: frames }
+}
+
+/// All the frames' flags are known.
+pub fn VadStream.done(s: VadStream) -> bool { s.vf.len() >= s.frames }
+
+/// `chunks` more chunks of `x` (whole 640-sample frames): the stateless part in parallel, then the LSTM.
+pub fn Vad.advance(v: Vad, mut s: VadStream, x: [f32], chunks: u64) needs { std.tasks.Tasks } {
+    let nc = x.len() / VAD_CHUNK
+    let c0 = s.probs.len()
+    let c1 = std.num.min(nc, c0 + chunks)
+    let blocks: Vec<u64> = []
+    let bs: u64 = 64
+    let b0 = c0
+    while b0 < c1 { blocks.push(b0); b0 += bs }
+    let fronts = std.tasks.par_map(blocks, { a =>
+        let e = std.num.min(c1, a + bs)
+        let g: Vec<Vec<f32>> = []
+        for c in a..e { g.push(v.front(x, c * VAD_CHUNK)) }
+        g
+    })
+    for g in fronts {
+        for gi in g { s.probs.push(v.back(mut s.st, gi)) }
+    }
+    let all = s.probs.len() >= nc
+    while s.vf.len() < s.frames {
+        let f = s.vf.len()
+        let need = (f + 1) * 640 / VAD_CHUNK
+        if need > s.probs.len() && !all { break }
+        while s.c < s.probs.len() && (s.c + 1) * VAD_CHUNK <= (f + 1) * 640 {
+            let p = s.probs[s.c]
+            s.inn = p > s.on || (s.inn && p > s.off)
+            s.c += 1
+        }
+        s.vf.push(s.inn)
+    }
+}

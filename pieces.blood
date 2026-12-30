@@ -1,0 +1,387 @@
+/// tinyasr's file pipeline (file.rs `Transcription`): the audio is cut where the speaker has finished a sentence
+/// instead of every 20 s. Silero VAD flags each 40 ms frame; 0.24 s into a pause the end-of-turn head is asked
+/// whether the speaker has finished; 3 s of silence also ends a piece; a piece is at most 20 s from its first
+/// speech. A piece cut at 20 s keeps its words up to the last . ? ! (else up to its longest pause) and the rest is
+/// decoded again with the next piece, with 1 s (4 s) of left context. Pauses longer than 1.6 s are shortened before
+/// decoding (`compress`), as tinyasr's live session does.
+namespace ta
+
+pub const FR: u64 = 640
+priv const LONG: u64 = 75          // frames of silence that end a sentence (3 s)
+priv const CAPF: u64 = 500         // most frames of a piece from its first speech (20 s)
+priv const PADF: u64 = 6           // 0.24 s
+priv const TAILS: u64 = 12800      // silence after a decoded piece (0.8 s)
+
+/// A word with the times (s) of its first and last token.
+pub struct W { pub w: str, pub t: f64, pub te: f64 }
+
+/// Speech flags per 40 ms frame of `x` (whole frames): p > on starts speech, p <= off ends it, as tinyasr's
+/// `heard_to` does.
+pub fn speech_flags(probs: [f32], frames: u64, on: f32, off: f32) -> Vec<bool> {
+    let vf: Vec<bool> = Vec.with_capacity(frames)
+    let c: u64 = 0
+    let inn = false
+    for f in 0u64..frames {
+        while c < probs.len() && (c + 1) * VAD_CHUNK <= (f + 1) * FR {
+            let p = probs[c]
+            inn = p > on || (inn && p > off)
+            c += 1
+        }
+        vf.push(inn)
+    }
+    vf
+}
+
+/// The frames f0..f1 as a decoding hears them: a silence longer than 1.6 s keeps its first and last 0.8 s
+/// (leading silence: its last 1 s), then 0.8 s of silence after. The kept frames' indices.
+pub fn compress(x: [f32], vf: [bool], f0: u64, f1: u64, tail: bool) -> (Vec<f32>, Vec<u64>) {
+    let n = f1 - f0
+    let first: u64 = n
+    for i in 0u64..n { if vf[f0 + i] { first = i; break } }
+    let keep: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        if vf[f0 + i] {
+            keep.push(i)
+            i += 1
+            continue
+        }
+        let j = i
+        while j < n && !vf[f0 + j] { j += 1 }
+        let lead = first == n || i < first
+        for k in i..j {
+            let ok = if lead { j - k <= 25 } else { j - i <= 40 || k - i < 20 || j - k <= 20 }
+            if ok || (j == n && k - i < 20) { keep.push(k) }
+        }
+        i = j
+    }
+    let out: Vec<f32> = Vec.with_capacity(keep.len() * FR + TAILS)
+    for k in keep { for s in 0u64..FR { out.push(x[(f0 + k) * FR + s]) } }
+    if tail { for _s in 0u64..TAILS { out.push(0.0) } }
+    let map: Vec<u64> = Vec.with_capacity(keep.len())
+    for k in keep { map.push(f0 + k) }
+    (out, map)
+}
+
+priv fn has_alnum(s: str) -> bool {
+    for c in s.chars() { if std.text.is_alphanumeric(c) { return true } }
+    false
+}
+
+/// (id, frame) pairs to words, each token's frame mapped back through `map`.
+pub fn words_t(pieces: [str], tf: [u64], map: [u64]) -> Vec<W> {
+    let out: Vec<W> = []
+    if map.len() == 0 { return out }
+    for k in 0u64..tf.len() / 2 {
+        let id = tf[2 * k]
+        if id == 12 { continue }
+        let fr = map[std.num.min(tf[2 * k + 1], map.len() - 1)]
+        let t = fr.to_f64() * 0.04
+        let p = if id < pieces.len() { pieces[id] } else { "" }
+        if out.len() > 0 && !p.starts_with("\u{2581}") {
+            let q = out.len() - 1
+            let w = out[q].clone()
+            w.w.push(p)
+            w.te = t
+            out[q] = w
+        } else {
+            out.push(W { w: std.text.replace(p, "\u{2581}", ""), t: t, te: t })
+        }
+    }
+    let kept: Vec<W> = []
+    for w in out { if w.w.len() > 0 { kept.push(w.clone()) } }
+    kept
+}
+
+/// A last word the end-of-turn head may still close: no . ? ! or a plain full stop.
+priv fn open_end(w: str) -> bool { !is_end(w) || (w.ends_with(".") && !w.ends_with("...")) }
+
+/// The last word of the audio closed: a full stop if the speaker had finished, else "...".
+priv fn close(w: str, finished: bool) -> str {
+    let s = w.clone()
+    while s.ends_with(".") { s = s[0..s.len() - 1].clone() }
+    let b = trim_trail(s)
+    if finished { b.push(".") } else { b.push("...") }
+    b
+}
+
+priv fn longest_pause(ws: [W]) -> u64 {
+    let best: u64 = ws.len()
+    let g: f64 = 0.0
+    if ws.len() < 2 { return best }
+    for j in 0u64..ws.len() - 1 {
+        let d = ws[j + 1].t - ws[j].te
+        if d > g { g = d; best = j }
+    }
+    best
+}
+
+/// Frame halfway between word j and j + 1.
+priv fn cut(ws: [W], j: u64) -> u64 { std.f64.floor((ws[j].te + ws[j + 1].t) / 2.0 / 0.04 + 0.5).to_u64() }
+
+/// Everything one transcription needs on the device.
+pub struct Engine {
+    pub g: GEnc
+    pub gd: GDec
+    pub r: Rnnt
+    pub h: Head
+    pub fb: Fbank
+    pub encodes: u64
+    pub enc_ns: u64
+    pub fb_ns: u64
+    pub sub_ns: u64
+    pub vad_ns: u64
+    pub dec_ns: u64
+    pub head_ns: u64
+    pub guess_ns: u64
+    pub vad: Vad
+    pub vs: VadStream
+}
+
+/// The full-context encoder output of `x`; 0 frames if it is shorter than 16 feature frames.
+/// While the GPU encodes, the VAD runs ahead on the CPU over `rec` (the recording).
+pub fn Engine.encode_audio(mut e: Engine, mut d: Dev, x: [f32], rec: [f32]) -> (Vec<f32>, u64) needs { GpuSys, std.tasks.Tasks } fails { GpuError } {
+    let t = fbank_frames(x.len())
+    if t < 16 { return ([], 0) }
+    let t0 = std.perf.now_ns()
+    let f = e.fb.all(x)
+    let ta = std.perf.now_ns()
+    let (nout, te) = e.g.encode_start(mut d, f, t, 1)?
+    let tb = std.perf.now_ns()
+    if !e.vs.done() { e.vad.advance(mut e.vs, rec, 625) }
+    let tc = std.perf.now_ns()
+    let r = e.g.encode_end(mut d, nout)?
+    e.fb_ns += ta - t0
+    e.sub_ns += tb - ta
+    e.vad_ns += tc - tb
+    e.encodes += 1
+    e.enc_ns += std.perf.now_ns() - t0
+    (r, te)
+}
+
+/// The speech flags known at least up to frame `f` (or to the end).
+pub fn Engine.heard(mut e: Engine, rec: [f32], f: u64) needs { std.tasks.Tasks } {
+    while !e.vs.done() && e.vs.vf.len() <= f { e.vad.advance(mut e.vs, rec, 1250) }
+}
+
+/// Greedy tokens and P(the speaker has finished) for an encoder output (tinyasr's head_on).
+pub fn Engine.head_on(mut e: Engine, mut d: Dev, enc: [f32], te: u64) -> f32 needs { GpuSys } fails { GpuError } {
+    if te == 0 { return -1.0 }
+    let t0 = std.perf.now_ns()
+    let tf = e.gd.greedy(mut d, enc, [te])?
+    let ids: Vec<u64> = []
+    for k in 0u64..tf[0].len() / 2 { ids.push(tf[0][2 * k]) }
+    let p = e.h.prob(enc, te, head_y(e.r, ids))
+    e.head_ns += std.perf.now_ns() - t0
+    p
+}
+
+/// P(finished) for raw audio (tinyasr's Models::eou); -1 if too short.
+pub fn Engine.eou(mut e: Engine, mut d: Dev, x: [f32], rec: [f32]) -> f32 needs { GpuSys, std.tasks.Tasks } fails { GpuError } {
+    let (enc, te) = e.encode_audio(mut d, x, rec)?
+    e.head_on(mut d, enc, te)?
+}
+
+pub fn Engine.search(mut e: Engine, mut d: Dev, enc: [f32], te: u64, beam: u64) -> Vec<u64> needs { GpuSys } fails { GpuError } {
+    if te == 0 { return [] }
+    let t0 = std.perf.now_ns()
+    let r = e.gd.search1(mut d, enc, te, beam)?
+    e.dec_ns += std.perf.now_ns() - t0
+    r
+}
+
+/// A piece found. A piece cut at 20 s is decoded at once (`done`), since the next piece starts where its words
+/// say; the others wait for one beam search dispatch at the end.
+priv struct Rec {
+    enc: Vec<f32>
+    te: u64
+    map: Vec<u64>
+    open0: u64
+    b: u64
+    quiet: u64
+    end: bool
+    last: bool
+    full: bool
+    next: u64
+    nctx: u64
+    done: bool
+    ws: Vec<W>
+}
+
+priv fn kept_words(pieces: [str], tf: [u64], map: [u64], open0: u64) -> Vec<W> {
+    let o0 = open0.to_f64() * 0.04 - 0.02
+    let ws: Vec<W> = []
+    for w in words_t(pieces, tf, map) { if w.t >= o0 { ws.push(w.clone()) } }
+    ws
+}
+
+/// Where a piece cut at 20 s ends and the next starts: (words kept, next start, its left context).
+priv fn cut_rule(ws: [W], b: u64) -> (u64, u64, u64) {
+    if ws.len() < 2 { return (ws.len(), b, 0) }
+    let j = ws.len() - 1
+    while j > 0 {
+        j -= 1
+        if is_end(ws[j].w) { return (j + 1, cut(ws, j), 25) }
+    }
+    let lp = longest_pause(ws)
+    let jj = if lp < ws.len() { lp } else { ws.len() - 2 }
+    (jj + 1, cut(ws, jj), 100)
+}
+
+/// The pieces from `open0` (with `ctx` frames of left context) to the end of the audio, none decoded yet.
+priv fn scan(mut e: Engine, mut d: Dev, pieces: [str], x: [f32], open0_in: u64, ctx_in: u64, beam: u64) -> Vec<Rec> needs { GpuSys, std.tasks.Tasks } fails { GpuError } {
+    let n = e.vs.frames
+    let recs: Vec<Rec> = []
+    let open0 = open0_in
+    let ctx = ctx_in
+    let tried: u64 = 0
+    loop {
+        let first = open0
+        while first < n {
+            e.heard(x, first)
+            if e.vs.vf[first] { break }
+            first += 1
+        }
+        if first >= n { break }
+        let cap_end = first + CAPF
+        e.heard(x, std.num.min(n - 1, cap_end + PADF + 25))
+        let b = first
+        let quiet: u64 = 0
+        let eou = false
+        let pre_enc: Vec<f32> = []
+        let pre_te: u64 = 0
+        let pre_map: Vec<u64> = []
+        let have_pre = false
+        while b < n && b < cap_end && quiet < LONG {
+            quiet = if e.vs.vf[b] { 0 } else { quiet + 1 }
+            b += 1
+            if quiet == PADF {
+                let silent = true
+                for f in b..std.num.min(b + PADF, n) { if e.vs.vf[f] { silent = false } }
+                if b > tried && silent {
+                    tried = b
+                    let p: f32 = -1.0
+                    if ctx == 0 {
+                        let (xc, map) = compress(x, e.vs.vf, open0, b, false)
+                        let (enc, te) = e.encode_audio(mut d, xc, x)?
+                        p = e.head_on(mut d, enc, te)?
+                        if p > 0.5 {
+                            pre_enc = enc
+                            pre_te = te
+                            pre_map = map
+                            have_pre = true
+                        }
+                    } else {
+                        let from = std.num.max(open0, if b > 750 { b - 750 } else { 0 })
+                        p = e.eou(mut d, x[from * FR..b * FR], x)?
+                    }
+                    if p > 0.5 {
+                        b = std.num.min(b + PADF, n)
+                        eou = true
+                        break
+                    }
+                }
+            }
+        }
+        let end = eou || quiet >= LONG
+        let full = !end && b >= cap_end && b < n
+        let last = !end && b >= n
+        let a = if open0 > ctx { open0 - ctx } else { 0 }
+        let rec = Rec { enc: [], te: 0, map: [], open0: open0, b: b, quiet: quiet, end: end, last: last, full: full, next: b, nctx: 0, done: false, ws: [] }
+        if have_pre {
+            rec.enc = pre_enc
+            rec.te = pre_te
+            rec.map = pre_map
+        } else {
+            let (xc, m2) = compress(x, e.vs.vf, a, b, true)
+            let (enc, te) = e.encode_audio(mut d, xc, x)?
+            rec.enc = enc
+            rec.te = te
+            rec.map = m2
+        }
+        if full && rec.te > 0 {
+            let tq = std.perf.now_ns()
+            let tf = e.search(mut d, rec.enc, rec.te, beam)?
+            e.guess_ns += std.perf.now_ns() - tq
+            let ws = kept_words(pieces, tf, rec.map, open0)
+            let (keep, nx, nc) = cut_rule(ws, b)
+            ws.truncate(keep)
+            rec.ws = ws
+            rec.next = nx
+            rec.nctx = nc
+            rec.done = true
+            rec.enc = []
+        }
+        if rec.next < open0 + 1 { rec.next = open0 + 1 }
+        open0 = rec.next
+        ctx = rec.nctx
+        tried = 0
+        recs.push(rec)
+    }
+    recs
+}
+
+/// The pieces of the recording `x` (16 kHz, whole 40 ms frames) with speech flags `vf`: each piece's words.
+/// Pieces that end a sentence are decoded together, in one beam search dispatch.
+pub fn transcribe_pieces(mut e: Engine, mut d: Dev, pieces: [str], x: [f32], beam: u64) -> Vec<Vec<str>> needs { GpuSys, std.tasks.Tasks, std.sys.Env, std.sys.Stdio } fails { GpuError } {
+    let done = scan(mut e, mut d, pieces, x, 0, 0, beam)?
+    let encs: Vec<f32> = []
+    let frames: Vec<u64> = []
+    let which: Vec<u64> = []
+    for k in 0u64..done.len() {
+        if !done[k].done && done[k].te > 0 {
+            for v in done[k].enc { encs.push(v) }
+            frames.push(done[k].te)
+            which.push(k)
+        }
+    }
+    if frames.len() > 0 {
+        let t0 = std.perf.now_ns()
+        let tfs = e.gd.search_t(mut d, encs, frames, beam)?
+        e.dec_ns += std.perf.now_ns() - t0
+        for q in 0u64..which.len() {
+            let r = done[which[q]].clone()
+            r.ws = kept_words(pieces, tfs[q], r.map, r.open0)
+            r.enc = []
+            done[which[q]] = r
+        }
+    }
+    if (std.sys.Env.var("TA_PROF") ?? "").len() > 0 { std.sys.Stdio.eprintln("encoder: fbank ${e.fb_ns / 1000000} ms, encode ${e.sub_ns / 1000000} ms, vad ${e.vad_ns / 1000000} ms"); std.sys.Stdio.eprintln("pieces cut at 20 s: beam ${e.guess_ns / 1000000} ms; batch beam ${e.dec_ns / 1000000} ms; gpu busy ${d.gpu_ns / 1000000} ms, ${d.dispatches} dispatches") }
+    // the text, in order
+    let out: Vec<Vec<str>> = []
+    let ended = true
+    for r in done {
+        let ws = r.ws.clone()
+        if ws.len() == 0 { continue }
+        let q = ws.len() - 1
+        if r.end {
+            if !is_end(ws[q].w) {
+                let w = ws[q].clone()
+                let s2 = trim_trail(w.w)
+                s2.push(".")
+                w.w = s2
+                ws[q] = w
+            }
+        } else if r.last && open_end(ws[q].w) {
+            let b = r.b
+            let from = std.num.max(r.open0, if b > 750 { b - 750 } else { 0 })
+            let turn: Vec<f32> = x[from * FR..b * FR].to_vec()
+            let padn = (PADF - std.num.min(r.quiet, PADF)) * FR
+            for _s in 0u64..padn { turn.push(0.0) }
+            let p = e.eou(mut d, turn, x)?
+            if p >= 0.0 {
+                let w = ws[q].clone()
+                w.w = close(w.w, p > 0.5)
+                ws[q] = w
+            }
+        }
+        let strs: Vec<str> = []
+        for w in ws { strs.push(w.w.clone()) }
+        let now_end = is_end(strs[strs.len() - 1])
+        if ended { strs[0] = cap(strs[0]) }
+        ended = now_end
+        out.push(balance_quotes(strs))
+    }
+    out
+}
+

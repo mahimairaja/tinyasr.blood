@@ -49,6 +49,9 @@ pub struct Dev {
     pub prof_names: Vec<str>
     pub prof_ns: Vec<u64>
     pub prof_cnt: Vec<u64>
+    priv scratch: Map<str, (u64, u64)>
+    priv pend_cb: u64
+    priv has_pend: bool
 }
 
 priv fn check(rc: i32) needs { GpuSys } fails { GpuError } {
@@ -63,7 +66,7 @@ priv fn check(rc: i32) needs { GpuSys } fails { GpuError } {
 pub fn Dev.open(emu: bool, src: str) -> Dev needs { GpuSys } fails { GpuError } {
     let d = Dev {
         emu: emu, name: "cpu emulator", dev: 0, queue: 0, lib: 0, bufs: [], store: [], pipes: Map.new(),
-        cb: 0, enc: 0, open_cb: false, gpu_ns: 0, dispatches: 0, bytes: 0, half: false, prof: false, prof_names: [], prof_ns: [], prof_cnt: [],
+        cb: 0, enc: 0, open_cb: false, gpu_ns: 0, dispatches: 0, bytes: 0, half: false, prof: false, prof_names: [], prof_ns: [], prof_cnt: [], scratch: Map.new(), pend_cb: 0, has_pend: false,
     }
     if emu { return d }
     let dev: u64 = 0
@@ -103,6 +106,26 @@ pub fn Dev.upload(mut d: Dev, h: u64, v: [f32]) needs { GpuSys } fails { GpuErro
     check(GpuSys.tb_buffer_write(d.bufs[h], 0, b.view_of()))?
 }
 
+/// A reusable buffer named `key` of at least `n` floats (contents left over from its last use).
+pub fn Dev.scratch(mut d: Dev, key: str, n: u64) -> u64 needs { GpuSys } fails { GpuError } {
+    let have = d.scratch.lookup(key)
+    if have.is_some() {
+        let (h, cap) = have.unwrap_or((0u64, 0u64))
+        if cap >= n { return h }
+    }
+    let c = n + n / 4 + 1024
+    let h = d.alloc(c)?
+    d.scratch.insert(key.clone(), (h, c))
+    h
+}
+
+/// `v` into the reusable buffer `key`.
+pub fn Dev.put_scratch(mut d: Dev, key: str, v: [f32]) -> u64 needs { GpuSys } fails { GpuError } {
+    let h = d.scratch(key, v.len())?
+    if v.len() > 0 { d.upload(h, v)? }
+    h
+}
+
 /// Uploads `v` into a new buffer and returns its id.
 pub fn Dev.put(mut d: Dev, v: [f32]) -> u64 needs { GpuSys } fails { GpuError } {
     let h = d.alloc(v.len())?
@@ -112,6 +135,7 @@ pub fn Dev.put(mut d: Dev, v: [f32]) -> u64 needs { GpuSys } fails { GpuError } 
 
 pub fn Dev.download(mut d: Dev, h: u64, n: u64) -> Vec<f32> needs { GpuSys } fails { GpuError } {
     if d.emu { return d.store[h][0..n].to_vec() }
+    d.wait()?
     let raw: Vec<u8> = Vec.filled(4 * n, 0u8)
     check(GpuSys.tb_buffer_read(d.bufs[h], 0, mut raw))?
     read_f32s(raw)
@@ -183,14 +207,29 @@ pub fn Dev.run1(mut d: Dev, name: str, binds: [Bind], params: [u32], n: u64) nee
 }
 
 /// Submits the queued work and waits for it.
-pub fn Dev.finish(mut d: Dev) needs { GpuSys } fails { GpuError } {
+/// Sends the queued kernels to the GPU without waiting for them (`wait`, `download` and `finish` wait).
+pub fn Dev.commit(mut d: Dev) needs { GpuSys } fails { GpuError } {
     if d.emu || !d.open_cb { return }
+    d.wait()?
     check(GpuSys.tb_cb_commit(d.cb, d.enc))?
+    d.open_cb = false
+    d.pend_cb = d.cb
+    d.has_pend = true
+}
+
+/// Waits for the kernels sent by `commit`.
+pub fn Dev.wait(mut d: Dev) needs { GpuSys } fails { GpuError } {
+    if !d.has_pend { return }
     let t0: u64 = 0
     let t1: u64 = 0
-    d.open_cb = false
-    check(GpuSys.tb_cb_wait(d.cb, mut t0, mut t1))?
+    d.has_pend = false
+    check(GpuSys.tb_cb_wait(d.pend_cb, mut t0, mut t1))?
     d.gpu_ns += t1 - t0
+}
+
+pub fn Dev.finish(mut d: Dev) needs { GpuSys } fails { GpuError } {
+    d.commit()?
+    d.wait()?
 }
 
 // ------------------------------------------------------------------------------------ emulator

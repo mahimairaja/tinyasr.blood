@@ -239,6 +239,41 @@ priv fn cmd_headcheck(a: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tas
     if flips == 0 { 0 } else { 1 }
 }
 
+
+/// beambench MODEL.tzf HEAD.bin: one piece's beam search and greedy decoding on the GPU, timed (the longest query).
+priv fn cmd_beambench(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, TzfError, GpuError } {
+    let tz = Tzf.parse(std.sys.Fs.read(a[1])?, { n => n.starts_with("decoder") || n.starts_with("joiner") })?
+    let r = Rnnt.load(mut tz)?
+    let d = open_dev(false)?
+    let gd = GDec.upload(mut d, r)?
+    let b = std.sys.Fs.read(a[2])?
+    let pos: u64 = 0
+    let best: Vec<f32> = []
+    let bt: u64 = 0
+    while pos < b.len() {
+        let te = std.bytes.load_u32_le(b, pos).to_u64()
+        let ni = std.bytes.load_u32_le(b, pos + 4).to_u64()
+        pos += 12 + 4 * ni
+        if te > bt { bt = te; best = read_f32s(b[pos..pos + 4 * te * 512]) }
+        pos += 4 * te * 512
+    }
+    let _w = gd.search_t(mut d, best, [bt], 4)?
+    let t0 = std.perf.now_ns()
+    for _i in 0u64..10 { let _x = gd.search_t(mut d, best, [bt], 4)? }
+    let t1 = std.perf.now_ns()
+    for _i in 0u64..10 { let _x = gd.greedy(mut d, best, [bt])? }
+    let t2 = std.perf.now_ns()
+    let a1 = gd.search_t(mut d, best, [bt], 4)?
+    let a2 = gd.search1(mut d, best, bt, 4)?
+    let t3 = std.perf.now_ns()
+    for _i in 0u64..10 { let _x = gd.search1(mut d, best, bt, 4)? }
+    let t4 = std.perf.now_ns()
+    let same = a1[0].len() == a2.len()
+    if same { for q in 0u64..a2.len() { if a1[0][q] != a2[q] { same = false } } }
+    std.sys.Stdio.eprintln("$bt frames: beam ${(t1 - t0) / 10000} us, greedy ${(t2 - t1) / 10000} us, split beam ${(t4 - t3) / 10000} us (same tokens: $same, ${a2.len() / 2} tokens)")
+    0
+}
+
 priv fn keep_all(name: str) -> bool {
     name.starts_with("encoder") || name.starts_with("lang_embed") || name.starts_with("decoder") || name.starts_with("joiner")
 }
@@ -251,14 +286,76 @@ priv fn secs(ns: u64) -> str {
     "$s.$pad$r"
 }
 
+
+priv fn keep_tx(name: str) -> bool { keep_all(name) || name.starts_with("eou_head") }
+
+priv fn text_f32(t: Tzf, k: str, fallback: f32) -> f32 {
+    let v = t.text.lookup(k)
+    if v.is_none() { return fallback }
+    let f = std.num.parse_f64(v.unwrap_or("")) catch { _ => fallback.to_f64() }
+    f.to_f32()
+}
+
+/// transcribe with --vad: tinyasr's file pipeline, pieces cut where sentences end (pieces.blood).
+priv fn cmd_transcribe_vad(a: [str], vad_path: str, timing: bool) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, TzfError, GpuError, WavError, VadError } {
+    let t0 = std.perf.now_ns()
+    let tz = Tzf.parse(std.sys.Fs.read(a[1])?, keep_tx)?
+    if !has_head(tz) { fail TzfError { message: "this model file has no end-of-turn head (eou_head.*), which --vad needs" } }
+    let on = text_f32(tz, "vad_on", 0.5)
+    let off = text_f32(tz, "vad_off", 0.35)
+    let m = Encoder.load(mut tz)?
+    let r = Rnnt.load(mut tz)?
+    let h = Head.load(mut tz)?
+    let pieces = tz.pieces.clone()
+    let vad = Vad.load(std.sys.Fs.read(vad_path)?)?
+    let d = open_dev(false)?
+    d.prof = (std.sys.Env.var("TA_KPROF") ?? "").len() > 0
+    let gd = GDec.upload(mut d, r)?
+    let g = GEnc.upload_b(mut d, m, 3200, 1)?
+    let t1 = std.perf.now_ns()
+    let x = read_wav(std.sys.Fs.read(a[2])?)?
+    let rem = x.len() % FR
+    if rem != 0 { for _i in 0u64..FR - rem { x.push(0.0) } }
+    let vs = VadStream.new(x.len() / FR, on, off)
+    vad.advance(mut vs, x, 1250)
+    let t2 = std.perf.now_ns()
+    let e = Engine { g: g, gd: gd, r: r, h: h, fb: Fbank.new(), encodes: 0, enc_ns: 0, fb_ns: 0, sub_ns: 0, vad_ns: 0, dec_ns: 0, head_ns: 0, guess_ns: 0, vad: vad, vs: vs }
+    let lines = transcribe_pieces(mut e, mut d, pieces, x, 4)?
+    let t3 = std.perf.now_ns()
+    let outs = ""
+    let nw: u64 = 0
+    for l in lines {
+        for i in 0u64..l.len() {
+            if i > 0 { outs.push(" ") }
+            outs.push(l[i])
+            nw += 1
+        }
+        outs.push("\n")
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(outs))?
+    if d.prof {
+        for i in 0u64..d.prof_names.len() { std.sys.Stdio.eprintln("prof ${d.prof_names[i]} ${ms(d.prof_ns[i])} ms in ${d.prof_cnt[i]} dispatches") }
+    }
+    if timing {
+        let audio = x.len() / 16
+        std.sys.Stdio.eprintln("audio ${secs(audio * 1000000)} s, ${lines.len()} pieces, $nw words; load ${secs(t1 - t0)} s, wav+vad ${secs(t2 - t1)} s, pieces ${secs(t3 - t2)} s (${e.encodes} encoder passes ${secs(e.enc_ns)} s, beam ${secs(e.dec_ns)} s, end-of-turn ${secs(e.head_ns)} s), total ${secs(std.perf.now_ns() - t0)} s")
+    }
+    0
+}
+
 /// transcribe MODEL FILE.wav [--cpu] [--time] [--batch N]: 16 kHz mono 16-bit WAV in, text out, one line per 20 s.
-priv fn cmd_transcribe(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, TzfError, GpuError, WavError } {
+priv fn cmd_transcribe(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, TzfError, GpuError, WavError, VadError } {
     let cpu = false
     let timing = false
     let bmax: u64 = 4
+    let vadp = ""
     let k: u64 = 3
     while k < a.len() {
         if a[k] == "--cpu" { cpu = true }
+        else if a[k] == "--vad" && k + 1 < a.len() {
+            vadp = a[k + 1]
+            k += 1
+        }
         else if a[k] == "--time" { timing = true }
         else if a[k] == "--batch" && k + 1 < a.len() {
             bmax = std.num.parse_u64(a[k + 1]) catch { _ => 4u64 }
@@ -270,6 +367,7 @@ priv fn cmd_transcribe(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, 
         }
         k += 1
     }
+    if vadp.len() > 0 { return cmd_transcribe_vad(a, vadp, timing)? }
     let t0 = std.perf.now_ns()
     let tz = Tzf.parse(std.sys.Fs.read(a[1])?, keep_all)?
     let m = Encoder.load(mut tz)?
@@ -388,6 +486,7 @@ priv fn run_transcribe(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, 
         WavError { message: m } => { std.sys.Stdio.eprintln("error: $m"); 1u8 }
         TzfError { message: m } => { std.sys.Stdio.eprintln("error: $m"); 1u8 }
         GpuError { message: m } => { std.sys.Stdio.eprintln("error (GPU): $m"); 1u8 }
+        VadError { message: m } => { std.sys.Stdio.eprintln("error: $m"); 1u8 }
         std.sys.IoError { path: p, .. } => { std.sys.Stdio.eprintln("error: cannot read $p"); 1u8 }
     }
 }
@@ -409,6 +508,7 @@ pub fn main() -> u8 fails { std.sys.IoError, TzfError, GpuError, WavError, VadEr
                 "transcribe" => provide { std.tasks.PoolTasks } { run_transcribe(a) }
                 "fbcheck" => provide { std.tasks.PoolTasks } { cmd_fbcheck(a)? }
                 "headcheck" => provide { std.tasks.PoolTasks } { cmd_headcheck(a)? }
+                "beambench" => cmd_beambench(a)?
                 "vadcheck" => provide { std.tasks.PoolTasks } { cmd_vadcheck(a)? }
                 _ => usage()
             }

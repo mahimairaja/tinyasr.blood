@@ -62,6 +62,18 @@ pub fn GDec.upload(mut d: Dev, r: Rnnt) -> GDec needs { GpuSys } fails { GpuErro
 /// Beam search (width `beam`, 1..4) over the encoder output of each piece: `enc` is every piece's frames
 /// one after another ([sum frames][512]), `frames[k]` piece k's count. Token ids of each piece's best hypothesis.
 pub fn GDec.search(g: GDec, mut d: Dev, enc: [f32], frames: [u64], beam: u64) -> Vec<Vec<u64>> needs { GpuSys } fails { GpuError } {
+    let tf = g.search_t(mut d, enc, frames, beam)?
+    let res: Vec<Vec<u64>> = []
+    for v in tf {
+        let ids: Vec<u64> = []
+        for k in 0u64..v.len() / 2 { ids.push(v[2 * k]) }
+        res.push(ids)
+    }
+    res
+}
+
+/// search, with each token's frame: per piece (id, frame) pairs, flat.
+pub fn GDec.search_t(g: GDec, mut d: Dev, enc: [f32], frames: [u64], beam: u64) -> Vec<Vec<u64>> needs { GpuSys } fails { GpuError } {
     let np = frames.len()
     let total: u64 = 0
     let pcv: Vec<u64> = []
@@ -77,15 +89,15 @@ pub fn GDec.search(g: GDec, mut d: Dev, enc: [f32], frames: [u64], beam: u64) ->
         for _k in 0u64..np { res.push([]) }
         return res
     }
-    let he = d.put(enc)?
-    let hep = d.alloc(total * 512)?
+    let he = d.put_scratch("dec_enc", enc)?
+    let hep = d.scratch("dec_ep", total * 512)?
     mm(mut d, g.enc_proj, at(he), at(hep), total, 0u32, 0u32)?
     let maxnodes = maxt * beam + 1
     let scr = 2 * 4 * 512 + 4 * g.nv
-    let hpc = d.put(u32s(pcv))?
-    let hscr = d.alloc(np * scr)?
-    let hnodes = d.alloc(np * maxnodes * 4)?
-    let hres = d.alloc(np * 2)?
+    let hpc = d.put_scratch("dec_pc", u32s(pcv))?
+    let hscr = d.scratch("dec_scr", np * scr)?
+    let hnodes = d.scratch("dec_nodes", np * maxnodes * 4)?
+    let hres = d.scratch("dec_res", np * 2)?
     d.run3("beam_rnnt", [], [at(hep), at(g.jw), at(g.jb), at(g.ids), at(g.emb), at(g.conv), at(g.dw), at(g.db), at(hpc), at(hscr), at(hnodes), at(hres), at(g.js), at(g.dws)],
         [u(g.nv), u(beam), u(g.ctxn), u(maxnodes), u(scr)], np, 1, 1, 512)?
     d.finish()?
@@ -94,16 +106,91 @@ pub fn GDec.search(g: GDec, mut d: Dev, enc: [f32], frames: [u64], beam: u64) ->
     for k in 0u64..np {
         let head = rv[2 * k].to_bits().to_u64()
         let len = rv[2 * k + 1].to_bits().to_u64()
-        let toks: Vec<u64> = Vec.filled(len, 0u64)
+        let toks: Vec<u64> = Vec.filled(2 * len, 0u64)
         let base = k * maxnodes * 4
         let at_n = head
         let q = len
         while q > 0 {
             q -= 1
-            toks[q] = nv[base + at_n * 4].to_bits().to_u64()
+            toks[2 * q] = nv[base + at_n * 4].to_bits().to_u64()
+            toks[2 * q + 1] = nv[base + at_n * 4 + 1].to_bits().to_u64()
             at_n = nv[base + at_n * 4 + 3].to_bits().to_u64()
         }
         res.push(toks)
     }
     res
+}
+
+/// Greedy decoding (up to 3 tokens a frame) of each piece, as tinyasr's Model::greedy: (id, frame) pairs, flat.
+pub fn GDec.greedy(g: GDec, mut d: Dev, enc: [f32], frames: [u64]) -> Vec<Vec<u64>> needs { GpuSys } fails { GpuError } {
+    let np = frames.len()
+    let total: u64 = 0
+    let pcv: Vec<u64> = []
+    let o: u64 = 0
+    for t in frames {
+        pcv.push(total)
+        pcv.push(t)
+        pcv.push(o)
+        total += t
+        o += 1 + 6 * t
+    }
+    let res: Vec<Vec<u64>> = []
+    if total == 0 {
+        for _k in 0u64..np { res.push([]) }
+        return res
+    }
+    let he = d.put_scratch("dec_enc", enc)?
+    let hep = d.scratch("dec_ep", total * 512)?
+    mm(mut d, g.enc_proj, at(he), at(hep), total, 0u32, 0u32)?
+    let hpc = d.put_scratch("dec_pc", u32s(pcv))?
+    let hout = d.scratch("dec_out", o)?
+    d.run3("greedy_rnnt", [], [at(hep), at(g.jw), at(g.jb), at(g.ids), at(g.emb), at(g.conv), at(g.dw), at(g.db), at(hpc), at(hout), at(g.js), at(g.dws)],
+        [u(g.nv), u(g.ctxn)], np, 1, 1, 512)?
+    d.finish()?
+    let ov = d.download(hout, o)?
+    for k in 0u64..np {
+        let b = pcv[3 * k + 2]
+        let n = ov[b].to_bits().to_u64()
+        let v: Vec<u64> = Vec.with_capacity(2 * n)
+        for q in 0u64..2 * n { v.push(ov[b + 1 + q].to_bits().to_u64()) }
+        res.push(v)
+    }
+    res
+}
+
+/// One piece's beam search, a frame per two dispatches (beam1_logits over the whole GPU, beam1_step): the same
+/// result as `search_t`, sooner for a single piece. (id, frame) pairs, flat.
+pub fn GDec.search1(g: GDec, mut d: Dev, enc: [f32], te: u64, beam: u64) -> Vec<u64> needs { GpuSys } fails { GpuError } {
+    if te == 0 { return [] }
+    let he = d.put_scratch("dec_enc", enc)?
+    let hep = d.scratch("dec_ep", te * 512)?
+    mm(mut d, g.enc_proj, at(he), at(hep), te, 0u32, 0u32)?
+    let maxnodes = te * beam + 1
+    let scr = 2 * 4 * 512 + 4 * g.nv
+    let hscr = d.scratch("dec_scr", scr)?
+    let hnodes = d.scratch("dec_nodes", maxnodes * 4)?
+    let hres = d.scratch("dec_res", 2)?
+    let hst = d.scratch("dec_state", 64)?
+    let binds = [at(hep), at(g.jw), at(g.jb), at(g.ids), at(g.emb), at(g.conv), at(g.dw), at(g.db), at(hres), at(hscr), at(hnodes), at(hres), at(g.js), at(g.dws), at(hst)]
+    let ntg = (g.nv + 63) / 64
+    d.run3("beam1_step", [], binds, [u(g.nv), u(beam), u(g.ctxn), u(maxnodes), u(scr), 0u32, u(te), 0u32], 1, 1, 1, 512)?
+    for i in 0u64..te {
+        d.run3("beam1_logits", [], binds, [u(g.nv), u(beam), u(g.ctxn), u(maxnodes), u(scr), u(i), u(te), 1u32], ntg, 1, 1, 512)?
+        d.run3("beam1_step", [], binds, [u(g.nv), u(beam), u(g.ctxn), u(maxnodes), u(scr), u(i), u(te), 1u32], 1, 1, 1, 512)?
+    }
+    d.finish()?
+    let rv = d.download(hres, 2)?
+    let head = rv[0].to_bits().to_u64()
+    let len = rv[1].to_bits().to_u64()
+    let nv = d.download(hnodes, std.num.max(1u64, len) * 0 + maxnodes * 4)?
+    let toks: Vec<u64> = Vec.filled(2 * len, 0u64)
+    let at_n = head
+    let q = len
+    while q > 0 {
+        q -= 1
+        toks[2 * q] = nv[at_n * 4].to_bits().to_u64()
+        toks[2 * q + 1] = nv[at_n * 4 + 1].to_bits().to_u64()
+        at_n = nv[at_n * 4 + 3].to_bits().to_u64()
+    }
+    toks
 }
