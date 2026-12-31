@@ -1,6 +1,9 @@
 // Zipformer2 encoder kernels of TinyASR, from tinyasr.blood (kernels.metal). All FP32.
-// element, 256 threads per group, bounds-checked. Uint parameters come through buffer(15).
+// Every kernel but mm is 1-D: one thread per output element, 256 threads per group, bounds-checked. Uint parameters
+// come through buffer(15).
 #include <metal_stdlib>
+// IEEE math as tinyasr.blood compiles these kernels (fastMathEnabled = NO): fast tanh and exp overflow to NaN.
+#pragma METAL fp math_mode(safe)
 using namespace metal;
 
 constant uint FC_BIAS [[function_constant(0)]];  // 1: add bias at the store
