@@ -33,6 +33,7 @@ def swoosh_r(x):
     return swoosh(x, 1.0, 0.3132617)
 
 
+@use_kernel_forward_from_hub("ZipformerBiasNorm")
 class ZipformerBiasNorm(nn.Module):
     """x * exp(log_scale) / rms(x - bias), per frame."""
 
@@ -530,6 +531,15 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
                 dp = j.decoder_proj(self.decoder(torch.tensor([ctx], device=enc.device)))[0]
         return toks
 
+    def _kernelize_for_device(self):
+        """Hub kernels are chosen for the device the model is on when it is kernelized. A model loaded on the CPU and
+        moved to the GPU afterwards (as pipelines do without `accelerate`) is kernelized again for its new device."""
+        if not getattr(self, "use_kernels", False) or getattr(self, "_kernels_for", None) == self.device.type:
+            return
+        self._kernels_for = self.device.type
+        if self.device.type != "cpu":
+            self.set_use_kernels(True)
+
     @torch.no_grad()
     def generate(self, input_features, attention_mask=None, language=0, num_beams=None, **kwargs):
         """Token ids for each input. Each input is given as its pieces (`input_features`: pieces x t x 80, with
@@ -537,6 +547,7 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
         as the processor returns them). Returns a list (one entry per input) of lists of token-id lists (one per
         piece)."""
         num_beams = num_beams or self.config.beam_width
+        self._kernelize_for_device()
         counts = kwargs.get("piece_counts")
         if counts is None:
             counts = [input_features.shape[0]]

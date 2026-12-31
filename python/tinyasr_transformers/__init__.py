@@ -38,6 +38,42 @@ class _NoZipformerKernelNotices(logging.Filter):
         return "for layer `Zipformer" not in record.getMessage()
 
 
+# Metal kernels for the Apple GPU, from a local build of the kernel repo when TINYASR_KERNELS points at it. (The Hub
+# repo KERNEL_REPO is not published yet; once it is, it becomes the default.)
+KERNEL_REPO = "mahimairaja/tinyasr-zipformer"
+KERNEL_LAYERS = (
+    "ZipformerFeedForward",
+    "ZipformerAttentionWeights",
+    "ZipformerSelfAttention",
+    "ZipformerNonlinAttention",
+    "ZipformerConvolutionModule",
+    "ZipformerBiasNorm",
+)
+
+
+def _register_kernels():
+    import os
+    from pathlib import Path
+
+    from kernels import LayerRepository, LocalLayerRepository, register_kernel_mapping
+
+    local = os.environ.get("TINYASR_KERNELS")
+    if not local:
+        return
+
+    def repo(name):
+        if local:
+            return LocalLayerRepository(Path(local), layer_name=name)
+        return LayerRepository(repo_id=KERNEL_REPO, layer_name=name, version=1)
+
+    register_kernel_mapping({name: {"mps": repo(name)} for name in KERNEL_LAYERS})
+
+
+try:
+    _register_kernels()
+except ImportError:
+    pass
+
 for _name in ("kernels", "kernels._internals.layer.layer"):
     logging.getLogger(_name).addFilter(_NoZipformerKernelNotices())
 
