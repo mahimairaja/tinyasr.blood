@@ -1,0 +1,7 @@
+torch>=2.10
+transformers>=5.27
+safetensors
+numpy
+
+[kernels]
+kernels>=0.19

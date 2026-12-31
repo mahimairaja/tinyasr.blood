@@ -5,7 +5,7 @@ A proof of concept that runs [TinyASR](https://github.com/TelegramMessenger/Tiny
 `AutoProcessor` and `generate()`.
 
 It is a PyTorch port of the reference encoder, filterbank, beam search and text formatting from
-[tinyasr.blood](../tinyasr.blood). Everything is checked against that engine:
+[tinyasr.blood](..). Everything is checked against that engine:
 
 | Check | Result |
 |---|---|
@@ -19,8 +19,10 @@ The goal is to upstream the model into Transformers. Until that lands, install i
 ## Install
 
 ```bash
-pip install -r requirements.txt
+pip install "git+https://github.com/mahimairaja/tinyasr.blood#subdirectory=python"
 ```
+
+For development, from this folder: `pip install -r requirements.txt`.
 
 ## Get the weights
 
@@ -75,8 +77,8 @@ greedy decoding).
 - `generate`: TinyASR's beam search (one symbol a frame, the best 4 hypotheses kept, equal token sequences merged).
 - `ZipformerProcessor.batch_decode`: TinyASR's text rules (capital after a sentence end, balanced quotes, a full
   stop at the end).
-- The heavy layers (attention, feed-forward, convolution, front end, decoder) are tagged with
-  `@use_kernel_forward_from_hub`, so faster Hub kernels can replace them later without touching the model code.
+- The heavy layers (attention, feed-forward, convolution, BiasNorm) are tagged with `@use_kernel_forward_from_hub`. On the
+  Apple GPU, [`../kernels`](../kernels) replaces them with the engine's own Metal kernels (see its folder).
 
 ## Weights
 
