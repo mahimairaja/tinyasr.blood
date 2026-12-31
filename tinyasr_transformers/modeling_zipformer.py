@@ -435,36 +435,63 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
         return ZipformerRNNTOutput(last_hidden_state=self.encode(feats, language))
 
     @torch.no_grad()
+    def _search_weights(self, language):
+        """CPU copies of the joiner and prediction network for one language: the search runs many tiny steps, which
+        are faster on the CPU than as GPU launches."""
+        cache = self.__dict__.setdefault("_search_cache", {})
+        key = (language, self.joiner.output_linear.weight.data_ptr())
+        if key not in cache:
+            ids, _ = self.language_ids(language)
+            j = self.joiner
+            cache[key] = {
+                "ids": ids.tolist(),
+                "w_out": j.output_linear.weight[ids.to(j.output_linear.weight.device)].detach().float().cpu().contiguous(),
+                "b_out": j.output_linear.bias[ids.to(j.output_linear.bias.device)].detach().float().cpu(),
+                "emb": self.decoder.embedding.weight.detach().float().cpu(),
+                "conv": self.decoder.conv.weight.detach().float().cpu(),
+                "dp_w": j.decoder_proj.weight.detach().float().cpu(),
+                "dp_b": j.decoder_proj.bias.detach().float().cpu(),
+                "dp": {},
+            }
+        return cache[key]
+
+    def _project_contexts(self, w, ctxs):
+        """Projected prediction-network outputs for token contexts (tuples), cached per context."""
+        todo = [c for c in dict.fromkeys(ctxs) if c not in w["dp"]]
+        if todo:
+            d = w["emb"].shape[1]
+            e = w["emb"][torch.tensor(todo)].transpose(1, 2)  # n x d x context
+            y = torch.relu(F.conv1d(e, w["conv"], groups=d // 4)[:, :, 0])
+            for c, row in zip(todo, F.linear(y, w["dp_w"], w["dp_b"])):
+                w["dp"][c] = row
+        return [w["dp"][c] for c in ctxs]
+
+    @torch.no_grad()
     def beam_search(self, enc, language=0, num_beams=4):
         """TinyASR's RNN-T beam search over one piece's encoder frames: one symbol a frame, the best `num_beams`
         candidates kept (ties by candidate order), equal token sequences merged by adding their probabilities."""
-        ids, _ = self.language_ids(language)
-        ids = ids.to(enc.device)
-        j = self.joiner
-        w_out, b_out = j.output_linear.weight[ids], j.output_linear.bias[ids]
-        ctx_n = self.config.context_size
-        ep = j.encoder_proj(enc)
-
-        def project(ctxs):
-            return j.decoder_proj(self.decoder(torch.tensor(ctxs, device=enc.device)))
-
-        hyps = [((), 0.0, (0,) * ctx_n)]
-        dps = project([hyps[0][2]])
+        w = self._search_weights(language)
+        ids, w_out_t, b_out = w["ids"], w["w_out"].T, w["b_out"]
+        nv, blank = len(ids), self.config.blank_id
+        ep = self.joiner.encoder_proj(enc).float().cpu()
+        hyps = [((), 0.0, (0,) * self.config.context_size)]
+        dps = torch.stack(self._project_contexts(w, [hyps[0][2]]))
         for i in range(ep.shape[0]):
-            h = torch.tanh(ep[i][None] + dps)
-            logp = torch.log_softmax(h @ w_out.T + b_out, dim=-1)
-            scores = torch.tensor([lp for _, lp, _ in hyps], device=enc.device)[:, None] + logp
-            flat = scores.reshape(-1)
-            # stable sort: equal scores keep candidate order
-            order = torch.sort(flat, descending=True, stable=True).indices[:num_beams].tolist()
-            nv = len(ids)
-            nxt, nxt_dp, pend = [], [], []
-            for c in order:
-                hi, k = divmod(c, nv)
-                tok = int(ids[k])
+            logp = torch.log_softmax(torch.addmm(b_out, torch.tanh(ep[i] + dps), w_out_t), dim=-1)
+            flat = (logp + torch.tensor([lp for _, lp, _ in hyps])[:, None]).reshape(-1)
+            k = min(num_beams, flat.numel())
+            vals, idx = torch.topk(flat, k)
+            if int((flat == vals[-1]).sum()) != int((vals == vals[-1]).sum()):
+                # a tie at the cut: take the lowest candidate indices, as the reference does
+                idx = torch.sort(flat, descending=True, stable=True).indices[:k]
+                vals = flat[idx]
+            order = sorted(zip(vals.tolist(), idx.tolist()), key=lambda t: (-t[0], t[1]))
+            nxt, src = [], []
+            for s, c in order:
+                hi, kk = divmod(c, nv)
+                tok = ids[kk]
                 toks, _, ctx = hyps[hi]
-                s = float(flat[c])
-                if tok != self.config.blank_id:
+                if tok != blank:
                     toks = toks + (tok,)
                     ctx = ctx[1:] + (tok,)
                 found = next((q for q, (t2, _, _) in enumerate(nxt) if t2 == toks), None)
@@ -473,13 +500,9 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
                     hi_, lo_ = max(lp, s), min(lp, s)
                     nxt[found] = (t2, hi_ + math.log(1.0 + math.exp(lo_ - hi_)), c2)
                 else:
-                    if tok != self.config.blank_id:
-                        pend.append(len(nxt))
                     nxt.append((toks, s, ctx))
-                    nxt_dp.append(dps[hi])
-            dps = torch.stack(nxt_dp)
-            if pend:
-                dps[pend] = project([nxt[q][2] for q in pend])
+                    src.append(hi)
+            dps = torch.stack(self._project_contexts(w, [c for _, _, c in nxt]))
             hyps = nxt
         best = 0
         for q in range(1, len(hyps)):

@@ -87,8 +87,8 @@ so does this port. The training weights also load (same tensor names), but they 
 ## Known limits
 
 - Batches run one piece at a time; there is no batched beam search yet.
-- The beam search runs in Python, so it is slower than the Blood engine, and on MPS it is slower than on CPU (many
-  small GPU calls). A 60 s clip takes about 0.9 s on an M4 CPU.
+- The beam search runs in Python, on the CPU with cached weights (it makes many tiny steps, which the CPU runs
+  faster than GPU launches). A 60 s clip takes about 0.4 s on an M4 with `device="mps"` and 0.7 s on the CPU.
 - No timestamps yet.
 - The `zipformer` model type is not in the ASR pipeline's list of transducers upstream, so this package registers a
   small subclass of the pipeline that adds it. Other models run exactly as in the stock pipeline.
