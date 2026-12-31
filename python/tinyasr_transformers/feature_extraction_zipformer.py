@@ -58,6 +58,13 @@ class ZipformerFeatureExtractor(SequenceFeatureExtractor):
         self._window = _povey_window()
         self._banks = _mel_banks(feature_size, sampling_rate)
 
+    def to_dict(self):
+        # The window and mel banks are computed from the settings, so they are not saved.
+        out = super().to_dict()
+        out.pop("_window", None)
+        out.pop("_banks", None)
+        return out
+
     def fbank(self, x):
         """Frames x 80 log-mel features of one waveform (float32, -1..1)."""
         x = np.asarray(x, dtype=np.float32)

@@ -29,7 +29,7 @@ Give it a recording, or just talk to it. It runs [TinyASR](https://github.com/dk
 You need an Apple Silicon Mac on macOS 15 or later.
 
 ```sh
-hf download mahimairaja/tinyasr.blood --local-dir tinyasr.blood && cd tinyasr.blood
+hf download mahimairaja/tinyasr.blood tinyasr-blood en-es-it-pt.tzf.gz silero_vad.onnx --local-dir tinyasr.blood && cd tinyasr.blood
 chmod +x tinyasr-blood && xattr -c tinyasr-blood && gunzip -k en-es-it-pt.tzf.gz
 ```
 
