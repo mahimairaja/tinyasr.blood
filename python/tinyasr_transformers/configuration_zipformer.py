@@ -18,6 +18,7 @@ class ZipformerConfig(PretrainedConfig):
         decoder_dim, joiner_dim, context_size: prediction network and joiner sizes.
         blank_id: the blank token.
         beam_width: beam width of `generate` (1: greedy).
+        metal_kernels: on MPS, download and use the engine's prebuilt Metal kernels.
         chunk_samples: audio is encoded in pieces of this many samples (20 s at 16 kHz), as TinyASR does.
     """
 
@@ -47,6 +48,7 @@ class ZipformerConfig(PretrainedConfig):
         blank_id=0,
         eou_id=12,
         beam_width=4,
+        metal_kernels=False,
         chunk_samples=320000,
         min_chunk_frames=16,
         **kwargs,
@@ -73,6 +75,7 @@ class ZipformerConfig(PretrainedConfig):
         self.blank_id = blank_id
         self.eou_id = eou_id
         self.beam_width = beam_width
+        self.metal_kernels = metal_kernels
         self.chunk_samples = chunk_samples
         self.min_chunk_frames = min_chunk_frames
         kwargs.setdefault("pad_token_id", blank_id)
