@@ -1,0 +1,25 @@
+[general]
+name = "tinyasr-zipformer"
+license = "Apache-2.0"
+backends = [
+  "metal",
+]
+version = 1
+edition = 6
+
+[general.hub]
+repo-id = "mahimairaja/tinyasr-zipformer"
+
+[torch]
+src = [
+  "torch-ext/torch_binding.cpp",
+  "torch-ext/torch_binding.h",
+]
+
+[kernel.tinyasr_zipformer_metal]
+language = "cpp-metal"
+depends = ["torch"]
+src = [
+  "tinyasr_zipformer_metal/tinyasr_zipformer.mm",
+  "tinyasr_zipformer_metal/tinyasr_zipformer.metal",
+]
