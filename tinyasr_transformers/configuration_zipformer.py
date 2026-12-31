@@ -17,7 +17,7 @@ class ZipformerConfig(PretrainedConfig):
         languages: language codes, in the order of their token blocks and language embeddings.
         decoder_dim, joiner_dim, context_size: prediction network and joiner sizes.
         blank_id: the blank token.
-        num_beams: beam width of `generate` (1: greedy).
+        beam_width: beam width of `generate` (1: greedy).
         chunk_samples: audio is encoded in pieces of this many samples (20 s at 16 kHz), as TinyASR does.
     """
 
@@ -46,7 +46,7 @@ class ZipformerConfig(PretrainedConfig):
         context_size=2,
         blank_id=0,
         eou_id=12,
-        num_beams=4,
+        beam_width=4,
         chunk_samples=320000,
         min_chunk_frames=16,
         **kwargs,
@@ -72,7 +72,7 @@ class ZipformerConfig(PretrainedConfig):
         self.context_size = context_size
         self.blank_id = blank_id
         self.eou_id = eou_id
-        self.num_beams = num_beams
+        self.beam_width = beam_width
         self.chunk_samples = chunk_samples
         self.min_chunk_frames = min_chunk_frames
         kwargs.setdefault("pad_token_id", blank_id)

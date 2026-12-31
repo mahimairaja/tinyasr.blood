@@ -7,9 +7,6 @@ class ZipformerProcessor(ProcessorMixin):
     """Audio in (`__call__` runs the feature extractor), text out (`batch_decode` formats each input as TinyASR does,
     one line per 20 s piece)."""
 
-    attributes = ["feature_extractor", "tokenizer"]
-    feature_extractor_class = "ZipformerFeatureExtractor"
-    tokenizer_class = "ZipformerTokenizer"
 
     def __init__(self, feature_extractor, tokenizer, **kwargs):
         super().__init__(feature_extractor, tokenizer, **kwargs)

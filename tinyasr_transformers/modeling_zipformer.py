@@ -513,7 +513,7 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
         `attention_mask` marking the frames of each piece, and `piece_counts` saying how many pieces each input has,
         as the processor returns them). Returns a list (one entry per input) of lists of token-id lists (one per
         piece)."""
-        num_beams = num_beams or self.config.num_beams
+        num_beams = num_beams or self.config.beam_width
         counts = kwargs.get("piece_counts")
         if counts is None:
             counts = [input_features.shape[0]]
