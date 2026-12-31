@@ -5,6 +5,7 @@ module names follow the icefall/TinyASR checkpoints, so their tensors load as th
 plain PyTorch forward and is tagged for Hub kernels, so `kernelize()` can swap in faster implementations.
 """
 
+import logging
 import math
 from dataclasses import dataclass
 
@@ -567,3 +568,51 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
             out.append(per_piece[i : i + c])
             i += c
         return ZipformerGenerateOutput(sequences=out)
+
+
+# Hub kernels. Kept in this file so the remote-code copy on the Hub gets them too.
+class _NoZipformerKernelNotices(logging.Filter):
+    """Our layers are tagged for Hub kernels that are not published yet; drop only those layers' notices."""
+
+    def filter(self, record):
+        return "for layer `Zipformer" not in record.getMessage()
+
+
+# Metal kernels for the Apple GPU, from a local build of the kernel repo when TINYASR_KERNELS points at it. (The Hub
+# repo KERNEL_REPO is not published yet; once it is, it becomes the default.)
+KERNEL_REPO = "mahimairaja/tinyasr-zipformer"
+KERNEL_LAYERS = (
+    "ZipformerFeedForward",
+    "ZipformerAttentionWeights",
+    "ZipformerSelfAttention",
+    "ZipformerNonlinAttention",
+    "ZipformerConvolutionModule",
+    "ZipformerBiasNorm",
+)
+
+
+def _register_kernels():
+    import os
+    from pathlib import Path
+
+    from kernels import LayerRepository, LocalLayerRepository, register_kernel_mapping
+
+    local = os.environ.get("TINYASR_KERNELS")
+    if not local:
+        return
+
+    def repo(name):
+        if local:
+            return LocalLayerRepository(Path(local), layer_name=name)
+        return LayerRepository(repo_id=KERNEL_REPO, layer_name=name, version=1)
+
+    register_kernel_mapping({name: {"mps": repo(name)} for name in KERNEL_LAYERS})
+
+
+try:
+    _register_kernels()
+except ImportError:
+    pass
+
+for _name in ("kernels", "kernels._internals.layer.layer"):
+    logging.getLogger(_name).addFilter(_NoZipformerKernelNotices())
