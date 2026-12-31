@@ -2,9 +2,13 @@
 // Every kernel but mm is 1-D: one thread per output element, 256 threads per group, bounds-checked. Uint parameters
 // come through buffer(15).
 #include <metal_stdlib>
-// IEEE math as tinyasr.blood compiles these kernels (fastMathEnabled = NO): fast tanh and exp overflow to NaN.
-#pragma METAL fp math_mode(safe)
 using namespace metal;
+// kernel-builder compiles with fast math, where tanh is NaN above about 44 and exp, log lose accuracy. The engine's
+// kernels expect IEEE results, so the copies below call the precise versions.
+#define tanh(x) precise::tanh(x)
+#define exp(x) precise::exp(x)
+#define log(x) precise::log(x)
+#define rsqrt(x) precise::rsqrt(x)
 
 constant uint FC_BIAS [[function_constant(0)]];  // 1: add bias at the store
 constant uint FC_ACT  [[function_constant(1)]];  // 0 none, 1 swoosh_l, 2 swoosh_r
