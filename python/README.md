@@ -92,16 +92,18 @@ greedy decoding).
 | Transformers, MPS with the Metal kernels | 0.33 s |
 | tinyasr.blood, GPU (encoder + decoder) | 0.20 s |
 
-On the Apple GPU the model uses the engine's Metal kernels for its attention, feed-forward, convolution and norm
-layers (see [`../kernels`](../kernels)). Until that kernel is on the Hub, point `TINYASR_KERNELS` at a local build:
+On the Apple GPU the model can use the engine's own Metal kernels for its attention, feed-forward, convolution and
+norm layers (source in [`../kernels`](../kernels)). They are off by default. Turn them on with `metal_kernels=True`:
 
-```bash
-cd kernels && nix run .#build-and-copy -L
-TINYASR_KERNELS=$PWD/build python your_script.py
+```python
+asr = pipeline("automatic-speech-recognition", model="mahimairaja/tinyasr.blood", trust_remote_code=True,
+               device="mps", model_kwargs={"metal_kernels": True})
 ```
 
-Kernels are used whenever the model runs on MPS; pass `use_kernels=False` to `from_pretrained` (or
-`model_kwargs={"use_kernels": False}` to `pipeline`) to turn them off.
+The first run downloads a prebuilt kernel (about 50 KB) for your PyTorch version (2.10 to 2.16, Apple Silicon) from the
+Hugging Face repo, or from the [kernels-v1 release](https://github.com/mahimairaja/tinyasr.blood/releases/tag/kernels-v1)
+on GitHub. To use your own build instead, run `cd kernels && nix run .#build-and-copy -L` and set
+`TINYASR_KERNELS=$PWD/build`.
 
 ## Weights
 

@@ -19,6 +19,8 @@ from transformers.utils import ModelOutput
 
 from .configuration_zipformer import ZipformerConfig
 
+logger = logging.getLogger(__name__)
+
 
 def swoosh(x, shift, c):
     """softplus(x - shift) - 0.08 x - c, with softplus written as max(v, 0) + ln(1 + exp(-|v|))."""
@@ -534,12 +536,16 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
 
     def _kernelize_for_device(self):
         """Hub kernels are chosen for the device the model is on when it is kernelized. A model loaded on the CPU and
-        moved to the GPU afterwards (as pipelines do without `accelerate`) is kernelized again for its new device."""
+        moved to the GPU afterwards (as pipelines do without `accelerate`) is kernelized again for its new device. With
+        `metal_kernels=True` on MPS, the prebuilt Metal kernels are fetched first (see `fetch_metal_kernels`)."""
         if not getattr(self, "use_kernels", False) or getattr(self, "_kernels_for", None) == self.device.type:
             return
         self._kernels_for = self.device.type
-        if self.device.type != "cpu":
-            self.set_use_kernels(True)
+        if self.device.type == "cpu":
+            return
+        if self.device.type == "mps" and getattr(self.config, "metal_kernels", False):
+            fetch_metal_kernels()
+        self.set_use_kernels(True)
 
     @torch.no_grad()
     def generate(self, input_features, attention_mask=None, language=0, num_beams=None, **kwargs):
@@ -591,22 +597,66 @@ KERNEL_LAYERS = (
 )
 
 
-def _register_kernels():
-    import os
+# Prebuilt Metal kernels, one build per PyTorch version, until the Hub kernel repo is approved.
+KERNEL_FILES_REPO = "mahimairaja/tinyasr.blood"
+KERNEL_RELEASE = "https://github.com/mahimairaja/tinyasr.blood/releases/download/kernels-v1/"
+_kernels_registered = False
+
+
+def _register(path):
     from pathlib import Path
 
-    from kernels import LayerRepository, LocalLayerRepository, register_kernel_mapping
+    from kernels import LocalLayerRepository, register_kernel_mapping
+
+    global _kernels_registered
+    register_kernel_mapping(
+        {name: {"mps": LocalLayerRepository(Path(path), layer_name=name)} for name in KERNEL_LAYERS}
+    )
+    _kernels_registered = True
+
+
+def _register_kernels():
+    """A local build of kernels/ (`nix run .#build-and-copy`), when TINYASR_KERNELS points at its build folder."""
+    import os
 
     local = os.environ.get("TINYASR_KERNELS")
-    if not local:
+    if local:
+        _register(local)
+
+
+def fetch_metal_kernels():
+    """Downloads the prebuilt Metal kernels matching this PyTorch (from the Hugging Face repo, else the GitHub release)
+    and maps the model's layers to them. Does nothing when kernels are mapped already (TINYASR_KERNELS)."""
+    if _kernels_registered:
         return
+    import tarfile
+    import urllib.request
+    from pathlib import Path
 
-    def repo(name):
-        if local:
-            return LocalLayerRepository(Path(local), layer_name=name)
-        return LayerRepository(repo_id=KERNEL_REPO, layer_name=name, version=1)
+    major, minor = torch.__version__.split(".")[:2]
+    variant = f"torch{major}{minor}-metal-aarch64-darwin"
+    try:
+        from huggingface_hub import snapshot_download
 
-    register_kernel_mapping({name: {"mps": repo(name)} for name in KERNEL_LAYERS})
+        root = Path(snapshot_download(KERNEL_FILES_REPO, allow_patterns=[f"kernels/{variant}/*"])) / "kernels"
+        if not (root / variant).is_dir():
+            raise FileNotFoundError(variant)
+    except Exception:
+        from huggingface_hub.constants import HF_HOME
+
+        root = Path(HF_HOME) / "tinyasr-kernels-v1"
+        if not (root / variant).is_dir():
+            root.mkdir(parents=True, exist_ok=True)
+            archive = root / f"{variant}.tar.gz"
+            try:
+                urllib.request.urlretrieve(f"{KERNEL_RELEASE}tinyasr-zipformer-{variant}.tar.gz", archive)
+            except Exception:
+                logger.warning("No prebuilt Metal kernels for PyTorch %s.%s; using plain PyTorch.", major, minor)
+                return
+            with tarfile.open(archive) as tar:
+                tar.extractall(root, filter="data")
+            archive.unlink()
+    _register(root)
 
 
 try:
