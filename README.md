@@ -17,12 +17,21 @@
 
 Give it a recording, or just talk to it. It runs [TinyASR](https://github.com/dkaraush/tinyasr)'s speech model on the Mac GPU, so there is no API key and no per-minute bill.
 
-<p align="center"><img src="assets/demo.gif" alt="tinyasr.blood: 10 minutes of speech in 3.2 seconds on an M4 MacBook, then live transcription" width="100%"></p>
+<p align="center"><img src="assets/demo.gif" alt="tinyasr.blood: 10 minutes of speech in 3.2 seconds on an M4 Mac mini, then live transcription" width="100%"></p>
 
-| 10 minutes of speech, M4 MacBook, model loading included | tinyasr.blood | TinyASR, 4 threads |
+| 10 minutes of speech, M4 Mac mini, model loading included | tinyasr.blood | TinyASR, 4 threads |
 |---|---|---|
 | Cut at silences (use this one) | **about 3 s** | 3.9 s |
 | Cut every 20 seconds, a few words can go missing | **about 1.5 s** | 2.3 s |
+
+<p align="center">
+  <a href="https://github.com/sponsors/mahimairaja"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/sponsor-spots-dark.svg">
+    <img src="assets/sponsor-spots-light.svg" alt="Three open sponsor spots: one headline and two featured" width="100%">
+  </picture></a>
+</p>
+
+<p align="center"><sub><a href="https://github.com/sponsors/mahimairaja">Sponsor this project</a> from $5 a month. The top three logos show here and on the <a href="https://github.com/mahimairaja/voiceai">voiceai</a> list. Sponsors never change the code or the test results.</sub></p>
 
 ## Try it
 
@@ -69,7 +78,7 @@ Almost. We ran the same 10 minute recording (608 s) through both:
 | Live | 1,790 words | 1,790 words | 3 punctuation marks |
 | Cut every 20 seconds | 1,749 words | 1,749 words | 4 words |
 
-The test is one 608 second English recording, on an M4 MacBook with 16 GB. To run the 20 second test yourself: `scripts/bench.sh MODEL.tzf FILE.wav`.
+The test is one 608 second English recording, on an M4 Mac mini with 16 GB. To run the 20 second test yourself: `scripts/bench.sh MODEL.tzf FILE.wav`.
 
 ## Good to know
 
