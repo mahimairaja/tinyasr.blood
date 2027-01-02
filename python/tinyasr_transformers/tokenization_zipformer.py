@@ -128,7 +128,7 @@ class ZipformerTokenizer(PreTrainedTokenizer):
     def words(self, ids):
         return words_of(self.pieces, [int(i) for i in ids], skip=(self.eou_token_id,))
 
-    def _decode(self, token_ids, skip_special_tokens=False, **kwargs):
+    def _decode(self, token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=None, **kwargs):
         if isinstance(token_ids, int):
             token_ids = [token_ids]
         return " ".join(self.words(token_ids))
