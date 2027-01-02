@@ -99,8 +99,10 @@ class ZipformerFeatureExtractor(SequenceFeatureExtractor):
     def __call__(self, raw_speech, sampling_rate=None, return_tensors=None, **kwargs):
         if sampling_rate is not None and sampling_rate != self.sampling_rate:
             raise ValueError(f"The model expects audio at {self.sampling_rate} Hz, got {sampling_rate} Hz.")
-        if isinstance(raw_speech, np.ndarray) and raw_speech.ndim == 1 or (
-            isinstance(raw_speech, (list, tuple)) and len(raw_speech) and np.isscalar(raw_speech[0])
+        if (
+            isinstance(raw_speech, np.ndarray)
+            and raw_speech.ndim == 1
+            or (isinstance(raw_speech, (list, tuple)) and len(raw_speech) and np.isscalar(raw_speech[0]))
         ):
             raw_speech = [raw_speech]
         feats, counts = [], []

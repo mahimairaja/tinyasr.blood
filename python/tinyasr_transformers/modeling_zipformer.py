@@ -323,7 +323,9 @@ class ZipformerEncoderStacks(nn.Module):
         self.dims = config.encoder_dims
         self.encoders = nn.ModuleList(
             [
-                ZipformerLayers(config, s) if config.downsampling_factors[s] == 1 else ZipformerDownsampledStack(config, s)
+                ZipformerLayers(config, s)
+                if config.downsampling_factors[s] == 1
+                else ZipformerDownsampledStack(config, s)
                 for s in range(len(config.encoder_dims))
             ]
         )
@@ -420,7 +422,9 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
         """The token ids a language may emit: the shared block (blank first), then its own block."""
         c = self.config
         li = c.languages.index(language) if isinstance(language, str) else int(language)
-        own = range(c.shared_vocab_size + li * c.language_vocab_size, c.shared_vocab_size + (li + 1) * c.language_vocab_size)
+        own = range(
+            c.shared_vocab_size + li * c.language_vocab_size, c.shared_vocab_size + (li + 1) * c.language_vocab_size
+        )
         return torch.tensor(list(range(c.shared_vocab_size)) + list(own)), li
 
     def encode(self, feats, language=0):
@@ -448,7 +452,11 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
             j = self.joiner
             cache[key] = {
                 "ids": ids.tolist(),
-                "w_out": j.output_linear.weight[ids.to(j.output_linear.weight.device)].detach().float().cpu().contiguous(),
+                "w_out": j.output_linear.weight[ids.to(j.output_linear.weight.device)]
+                .detach()
+                .float()
+                .cpu()
+                .contiguous(),
                 "b_out": j.output_linear.bias[ids.to(j.output_linear.bias.device)].detach().float().cpu(),
                 "emb": self.decoder.embedding.weight.detach().float().cpu(),
                 "conv": self.decoder.conv.weight.detach().float().cpu(),
@@ -650,11 +658,14 @@ def fetch_metal_kernels():
     try:
         from huggingface_hub import snapshot_download
 
-        root = Path(
-            snapshot_download(
-                KERNEL_FILES_REPO, revision=KERNEL_FILES_REVISION, allow_patterns=[f"kernels/{variant}/*"]
+        root = (
+            Path(
+                snapshot_download(
+                    KERNEL_FILES_REPO, revision=KERNEL_FILES_REVISION, allow_patterns=[f"kernels/{variant}/*"]
+                )
             )
-        ) / "kernels"
+            / "kernels"
+        )
         if not (root / variant).is_dir():
             raise FileNotFoundError(variant)
     except OSError:  # FileNotFoundError, offline, the Hub's HTTP errors
@@ -673,7 +684,9 @@ def fetch_metal_kernels():
             got = hashlib.sha256(archive.read_bytes()).hexdigest()
             if got != want:
                 archive.unlink()
-                logger.warning("The Metal kernel archive for PyTorch %s.%s failed its checksum; using plain PyTorch.", major, minor)
+                logger.warning(
+                    "The Metal kernel archive for PyTorch %s.%s failed its checksum; using plain PyTorch.", major, minor
+                )
                 return
             with tarfile.open(archive) as tar:
                 tar.extractall(root, filter="data")

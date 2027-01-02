@@ -102,8 +102,13 @@ On the Apple GPU the model can use the engine's own Metal kernels for its attent
 norm layers (source in [`../kernels`](../kernels)). They are off by default. Turn them on with `metal_kernels=True`:
 
 ```python
-asr = pipeline("automatic-speech-recognition", model="mahimairaja/tinyasr.blood", trust_remote_code=True,
-               device="mps", model_kwargs={"metal_kernels": True})
+asr = pipeline(
+    "automatic-speech-recognition",
+    model="mahimairaja/tinyasr.blood",
+    trust_remote_code=True,
+    device="mps",
+    model_kwargs={"metal_kernels": True},
+)
 ```
 
 The first run downloads a prebuilt kernel (about 50 KB) for your PyTorch version (2.10 to 2.16, Apple Silicon) from the

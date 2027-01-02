@@ -8,6 +8,7 @@ and group), so the PyTorch model runs the same weights as the shipped runtime. W
 (tensor names as in the file), OUT_DIR/tzf_config.json (settings and text settings) and OUT_DIR/pieces.json
 (the BPE pieces).
 """
+
 import json
 import os
 import struct
@@ -46,7 +47,7 @@ class Reader:
     def s(self):
         n = self.u16()
         self.need(n)
-        v = self.b[self.p:self.p + n].decode("utf-8", "replace")
+        v = self.b[self.p : self.p + n].decode("utf-8", "replace")
         self.p += n
         return v
 
