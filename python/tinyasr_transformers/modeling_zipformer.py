@@ -8,6 +8,7 @@ plain PyTorch forward and is tagged for Hub kernels, so `kernelize()` can swap i
 import logging
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -396,7 +397,7 @@ class ZipformerRNNTJoiner(nn.Module):
 class ZipformerRNNTOutput(ModelOutput):
     """Encoder output of one piece of audio."""
 
-    last_hidden_state: torch.FloatTensor | None = None
+    last_hidden_state: torch.Tensor | None = None
 
 
 @dataclass
@@ -418,7 +419,7 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
         self.joiner = ZipformerRNNTJoiner(config)
         self.post_init()
 
-    def language_ids(self, language):
+    def language_ids(self, language: int | str) -> tuple[torch.Tensor, int]:
         """The token ids a language may emit: the shared block (blank first), then its own block."""
         c = self.config
         li = c.languages.index(language) if isinstance(language, str) else int(language)
@@ -427,14 +428,20 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
         )
         return torch.tensor(list(range(c.shared_vocab_size)) + list(own)), li
 
-    def encode(self, feats, language=0):
+    def encode(self, feats: torch.Tensor, language: int | str = 0) -> torch.Tensor:
         """One piece's fbank frames (t x 80) to encoder frames (t' x 512)."""
         _, li = self.language_ids(language)
         x = self.encoder_embed(feats)
         x = x + self.lang_embed.weight[li]
         return self.encoder(x)
 
-    def forward(self, input_features, attention_mask=None, language=0, **kwargs):
+    def forward(
+        self,
+        input_features: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        language: int | str = 0,
+        **kwargs: Any,
+    ) -> ZipformerRNNTOutput:
         """input_features: batch x t x 80. Returns the encoder output of the first item."""
         feats = input_features[0]
         if attention_mask is not None:
@@ -478,7 +485,7 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
         return [w["dp"][c] for c in ctxs]
 
     @torch.no_grad()
-    def beam_search(self, enc, language=0, num_beams=4):
+    def beam_search(self, enc: torch.Tensor, language: int | str = 0, num_beams: int = 4) -> list[int]:
         """TinyASR's RNN-T beam search over one piece's encoder frames: one symbol a frame, the best `num_beams`
         candidates kept (ties by candidate order), equal token sequences merged by adding their probabilities."""
         w = self._search_weights(language)
@@ -522,7 +529,7 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
         return list(hyps[best][0])
 
     @torch.no_grad()
-    def greedy_search(self, enc, language=0, max_symbols=3):
+    def greedy_search(self, enc: torch.Tensor, language: int | str = 0, max_symbols: int = 3) -> list[int]:
         ids, _ = self.language_ids(language)
         ids = ids.to(enc.device)
         j = self.joiner
@@ -555,7 +562,14 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
         self.set_use_kernels(True)
 
     @torch.no_grad()
-    def generate(self, input_features, attention_mask=None, language=0, num_beams=None, **kwargs):
+    def generate(
+        self,
+        input_features: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        language: int | str = 0,
+        num_beams: int | None = None,
+        **kwargs: Any,
+    ) -> ZipformerGenerateOutput:
         """Token ids for each input. Each input is given as its pieces (`input_features`: pieces x t x 80, with
         `attention_mask` marking the frames of each piece, and `piece_counts` saying how many pieces each input has,
         as the processor returns them). Returns a list (one entry per input) of lists of token-id lists (one per
@@ -643,7 +657,7 @@ def _register_kernels():
         _register(local)
 
 
-def fetch_metal_kernels():
+def fetch_metal_kernels() -> None:
     """Downloads the prebuilt Metal kernels matching this PyTorch (from the Hugging Face repo, else the GitHub release)
     and maps the model's layers to them. Does nothing when kernels are mapped already (TINYASR_KERNELS)."""
     if _kernels_registered:

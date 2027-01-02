@@ -1,6 +1,8 @@
 """Feature extractor of the Zipformer2 transducer (TinyASR): Kaldi log-mel filterbank, computed as TinyASR does it."""
 
 import math
+from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 from transformers import BatchFeature, SequenceFeatureExtractor
@@ -44,27 +46,27 @@ class ZipformerFeatureExtractor(SequenceFeatureExtractor):
 
     def __init__(
         self,
-        feature_size=80,
-        sampling_rate=16000,
-        padding_value=0.0,
-        chunk_samples=320000,
-        min_chunk_frames=16,
-        **kwargs,
-    ):
+        feature_size: int = 80,
+        sampling_rate: int = 16000,
+        padding_value: float = 0.0,
+        chunk_samples: int = 320000,
+        min_chunk_frames: int = 16,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(feature_size=feature_size, sampling_rate=sampling_rate, padding_value=padding_value, **kwargs)
         self.chunk_samples = chunk_samples
         self.min_chunk_frames = min_chunk_frames
         self._window = _povey_window()
         self._banks = _mel_banks(feature_size, sampling_rate)
 
-    def to_dict(self):
+    def to_dict(self) -> dict[str, Any]:
         # The window and mel banks are computed from the settings, so they are not saved.
         out = super().to_dict()
         out.pop("_window", None)
         out.pop("_banks", None)
         return out
 
-    def fbank(self, x):
+    def fbank(self, x: np.ndarray | Sequence[float]) -> np.ndarray:
         """Frames x 80 log-mel features of one waveform (float32, -1..1)."""
         x = np.asarray(x, dtype=np.float32)
         n = len(x)
@@ -87,7 +89,7 @@ class ZipformerFeatureExtractor(SequenceFeatureExtractor):
         e = power @ self._banks.T
         return np.log(np.maximum(e, np.finfo(np.float32).eps)).astype(np.float32)
 
-    def pieces(self, x):
+    def pieces(self, x: np.ndarray) -> list[np.ndarray]:
         """The fbank features of each piece of one waveform."""
         out = []
         for s0 in range(0, len(x), self.chunk_samples):
@@ -96,7 +98,13 @@ class ZipformerFeatureExtractor(SequenceFeatureExtractor):
                 out.append(f)
         return out
 
-    def __call__(self, raw_speech, sampling_rate=None, return_tensors=None, **kwargs):
+    def __call__(
+        self,
+        raw_speech: np.ndarray | Sequence[float] | Sequence[np.ndarray] | Sequence[Sequence[float]],
+        sampling_rate: int | None = None,
+        return_tensors: str | None = None,
+        **kwargs: Any,
+    ) -> BatchFeature:
         if sampling_rate is not None and sampling_rate != self.sampling_rate:
             raise ValueError(f"The model expects audio at {self.sampling_rate} Hz, got {sampling_rate} Hz.")
         if (
@@ -104,9 +112,11 @@ class ZipformerFeatureExtractor(SequenceFeatureExtractor):
             and raw_speech.ndim == 1
             or (isinstance(raw_speech, (list, tuple)) and len(raw_speech) and np.isscalar(raw_speech[0]))
         ):
-            raw_speech = [raw_speech]
+            inputs = [raw_speech]
+        else:
+            inputs = raw_speech
         feats, counts = [], []
-        for x in raw_speech:
+        for x in inputs:
             p = self.pieces(np.asarray(x, dtype=np.float32))
             feats.extend(p)
             counts.append(len(p))

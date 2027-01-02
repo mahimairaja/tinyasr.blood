@@ -3,6 +3,7 @@
 import json
 import os
 import unicodedata
+from collections.abc import Iterable
 
 from transformers import PreTrainedTokenizer
 
@@ -110,10 +111,10 @@ class ZipformerTokenizer(PreTrainedTokenizer):
         super().__init__(**kwargs)
 
     @property
-    def vocab_size(self):
+    def vocab_size(self) -> int:
         return len(self.pieces)
 
-    def get_vocab(self):
+    def get_vocab(self) -> dict[str, int]:
         return dict(self.vocab)
 
     def _tokenize(self, text, **kwargs):
@@ -125,7 +126,7 @@ class ZipformerTokenizer(PreTrainedTokenizer):
     def _convert_id_to_token(self, index):
         return self.pieces[index]
 
-    def words(self, ids):
+    def words(self, ids: Iterable[int]) -> list[str]:
         return words_of(self.pieces, [int(i) for i in ids], skip=(self.eou_token_id,))
 
     def _decode(self, token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=None, **kwargs):
@@ -133,7 +134,7 @@ class ZipformerTokenizer(PreTrainedTokenizer):
             token_ids = [token_ids]
         return " ".join(self.words(token_ids))
 
-    def format_pieces(self, pieces_ids):
+    def format_pieces(self, pieces_ids: Iterable[Iterable[int]]) -> str:
         """Text of one input from its pieces' token ids, one line per piece, as TinyASR prints it: a capital after a
         sentence end, quotes balanced, and a full stop at the end of the audio when the model wrote none."""
         lines, ended = [], True

@@ -1,5 +1,7 @@
 """Configuration of the Zipformer2 transducer (TinyASR)."""
 
+from collections.abc import Sequence
+
 from transformers import PretrainedConfig
 
 
@@ -26,33 +28,33 @@ class ZipformerConfig(PretrainedConfig):
 
     def __init__(
         self,
-        encoder_dims=(192, 256, 384, 512, 384, 256),
-        num_encoder_layers=(2, 2, 3, 3, 3, 2),
-        downsampling_factors=(1, 2, 4, 8, 4, 2),
-        feedforward_dims=(512, 768, 1024, 1536, 1024, 768),
-        num_heads=(4, 4, 4, 8, 4, 4),
-        query_head_dims=(32,) * 6,
-        value_head_dims=(12,) * 6,
-        pos_head_dims=(4,) * 6,
-        cnn_module_kernels=(31, 31, 15, 15, 15, 31),
-        pos_dim=48,
-        num_mel_bins=80,
-        vocab_size=4128,
-        shared_vocab_size=32,
-        language_vocab_size=1024,
-        languages=("en", "es", "it", "pt"),
-        num_language_embeddings=16,
-        decoder_dim=512,
-        joiner_dim=512,
-        context_size=2,
-        blank_id=0,
-        eou_id=12,
-        beam_width=4,
-        metal_kernels=False,
-        chunk_samples=320000,
-        min_chunk_frames=16,
+        encoder_dims: Sequence[int] = (192, 256, 384, 512, 384, 256),
+        num_encoder_layers: Sequence[int] = (2, 2, 3, 3, 3, 2),
+        downsampling_factors: Sequence[int] = (1, 2, 4, 8, 4, 2),
+        feedforward_dims: Sequence[int] = (512, 768, 1024, 1536, 1024, 768),
+        num_heads: Sequence[int] = (4, 4, 4, 8, 4, 4),
+        query_head_dims: Sequence[int] = (32,) * 6,
+        value_head_dims: Sequence[int] = (12,) * 6,
+        pos_head_dims: Sequence[int] = (4,) * 6,
+        cnn_module_kernels: Sequence[int] = (31, 31, 15, 15, 15, 31),
+        pos_dim: int = 48,
+        num_mel_bins: int = 80,
+        vocab_size: int = 4128,
+        shared_vocab_size: int = 32,
+        language_vocab_size: int = 1024,
+        languages: Sequence[str] = ("en", "es", "it", "pt"),
+        num_language_embeddings: int = 16,
+        decoder_dim: int = 512,
+        joiner_dim: int = 512,
+        context_size: int = 2,
+        blank_id: int = 0,
+        eou_id: int = 12,
+        beam_width: int = 4,
+        metal_kernels: bool = False,
+        chunk_samples: int = 320000,
+        min_chunk_frames: int = 16,
         **kwargs,
-    ):
+    ) -> None:
         self.encoder_dims = list(encoder_dims)
         self.num_encoder_layers = list(num_encoder_layers)
         self.downsampling_factors = list(downsampling_factors)
