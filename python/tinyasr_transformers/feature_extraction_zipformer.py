@@ -3,7 +3,6 @@
 import math
 
 import numpy as np
-
 from transformers import BatchFeature, SequenceFeatureExtractor
 
 LEN, SHIFT, NFFT = 400, 160, 512
@@ -41,7 +40,7 @@ class ZipformerFeatureExtractor(SequenceFeatureExtractor):
     Returns `input_features` (pieces x frames x 80, zero padded), `attention_mask` (pieces x frames) and
     `piece_counts` (pieces of each input)."""
 
-    model_input_names = ["input_features", "attention_mask", "piece_counts"]
+    model_input_names = ["input_features", "attention_mask", "piece_counts"]  # noqa: RUF012 (Transformers declares it a list)
 
     def __init__(
         self,

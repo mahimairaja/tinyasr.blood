@@ -12,7 +12,6 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 from torch import nn
-
 from transformers import PreTrainedModel
 from transformers.integrations import use_kernel_forward_from_hub
 from transformers.utils import ModelOutput
@@ -353,7 +352,7 @@ class ZipformerPreTrainedModel(PreTrainedModel):
     config_class = ZipformerConfig
     base_model_prefix = "zipformer"
     main_input_name = "input_features"
-    _no_split_modules = ["ZipformerLayer"]
+    _no_split_modules = ["ZipformerLayer"]  # noqa: RUF012 (Transformers declares it a list)
 
     def _init_weights(self, module):
         pass
@@ -658,7 +657,7 @@ def fetch_metal_kernels():
         ) / "kernels"
         if not (root / variant).is_dir():
             raise FileNotFoundError(variant)
-    except Exception:
+    except OSError:  # FileNotFoundError, offline, the Hub's HTTP errors
         from huggingface_hub.constants import HF_HOME
 
         root = Path(HF_HOME) / "tinyasr-kernels-v1"
@@ -667,7 +666,7 @@ def fetch_metal_kernels():
             archive = root / f"{variant}.tar.gz"
             try:
                 urllib.request.urlretrieve(f"{KERNEL_RELEASE}tinyasr-zipformer-{variant}.tar.gz", archive)
-            except Exception:
+            except OSError:  # URLError, HTTPError
                 logger.warning("No prebuilt Metal kernels for PyTorch %s.%s; using plain PyTorch.", major, minor)
                 return
             want = KERNEL_RELEASE_SHA256.get(f"torch{major}{minor}")

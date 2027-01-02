@@ -97,8 +97,8 @@ class ZipformerTokenizer(PreTrainedTokenizer):
     """TinyASR's token list (shared tokens, then one block per language). Decoding joins BPE pieces into words;
     `format_pieces` adds TinyASR's capitals, quote balancing and final full stop over the pieces of one input."""
 
-    vocab_files_names = {"vocab_file": "tokens.json"}
-    model_input_names = ["input_ids"]
+    vocab_files_names = {"vocab_file": "tokens.json"}  # noqa: RUF012 (Transformers declares it a dict)
+    model_input_names = ["input_ids"]  # noqa: RUF012 (Transformers declares it a list)
 
     def __init__(self, vocab_file, eou_token_id=12, **kwargs):
         with open(vocab_file, encoding="utf-8") as f:

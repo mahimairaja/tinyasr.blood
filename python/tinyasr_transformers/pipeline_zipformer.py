@@ -3,7 +3,9 @@
 Transformers' ASR pipeline chooses its transducer path from a list of model types; until `zipformer` is in that list
 upstream, this subclass adds it. Every other model runs exactly as in the stock pipeline."""
 
-from transformers.pipelines.automatic_speech_recognition import AutomaticSpeechRecognitionPipeline
+from transformers.pipelines.automatic_speech_recognition import (
+    AutomaticSpeechRecognitionPipeline,
+)
 
 
 class ZipformerASRPipeline(AutomaticSpeechRecognitionPipeline):
