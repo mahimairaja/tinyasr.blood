@@ -66,7 +66,7 @@ ffmpeg -i your-audio.m4a -ar 16000 -ac 1 -c:a pcm_s16le your-audio.wav
 | `live MODEL --vad silero_vad.onnx --mic` | Listens to the built-in microphone |
 | `live MODEL --vad silero_vad.onnx FILE.wav` | Runs a recording through live mode |
 
-Without `--mic` or a file, `live` reads raw 16 kHz audio from stdin. Pass `--lang CODE|IDX` (for example `--lang ru` or `--lang 1`) to select a language on multilingual models (default `0`). Add `--time` to `transcribe` to see where the time goes.
+Without `--mic` or a file, `live` reads raw 16 kHz audio from stdin. Pass `--lang CODE` or `--lang INDEX` (for example `--lang es` or `--lang 1`) to pick the language (default: the model's first, English). Add `--time` to `transcribe` to see where the time goes.
 
 ## Does it match TinyASR?
 
@@ -82,7 +82,7 @@ The test is one 608 second English recording, on an M4 Mac mini with 16 GB. To r
 
 ## Good to know
 
-- Only English is tested. The model also knows Spanish, Italian and Portuguese.
+- English is tested on 103 recordings. Spanish, Italian and Portuguese (`--lang es`, `it`, `pt`) are checked against TinyASR on a few synthetic clips only.
 - For clips of a few seconds, [TinyASR](https://github.com/dkaraush/tinyasr) itself is faster, because starting the GPU takes about 0.2 s.
 - Intel Macs, Linux and Windows are not supported.
 

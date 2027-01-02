@@ -275,7 +275,7 @@ priv fn cmd_beambench(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, s
 }
 
 priv fn keep_all(name: str) -> bool {
-    name.starts_with("encoder") || name.starts_with("lang_embed") || name.starts_with("decoder") || name.starts_with("joiner")
+    name.starts_with("encoder") || name.starts_with("lang_embed") || name.starts_with("decoder") || name.starts_with("joiner") || name.starts_with("lang_dec")
 }
 
 priv fn secs(ns: u64) -> str {
@@ -296,36 +296,36 @@ priv fn text_f32(t: Tzf, k: str, fallback: f32) -> f32 {
     f.to_f32()
 }
 
+/// The language `spec` names: a code from the file's lang.K entries (any case) or an index; "" is language 0.
 priv fn resolve_lang(t: Tzf, spec: str) -> u64 fails { TzfError } {
     if spec.len() == 0 { return 0 }
-    let n_cfg = t.setting("n_langs", 0)
-    let n_langs: u64 = if n_cfg > 0 {
-        n_cfg.to_u64()
-    } else {
-        let c: u64 = 0
-        while t.text.lookup("lang.$c").is_some() { c += 1 }
-        c
-    }
-    let idx = std.num.parse_u64(spec) catch { _ => std.u64.MAX }
-    if idx != std.u64.MAX {
-        if n_langs > 0 && idx >= n_langs {
-            fail TzfError { message: "language index $idx out of range (model has $n_langs)" }
-        }
+    let n = t.setting("n_langs", 1).to_u64()
+    if all_digits(spec) {
+        let idx = std.num.parse_u64(spec) catch { _ => n }
+        if idx >= n { fail TzfError { message: "language index $spec out of range (model has $n: ${lang_list(t, n)})" } }
         return idx
     }
-    let avail = ""
-    for i in 0u64..n_langs {
-        let code = t.text.lookup("lang.$i").unwrap_or("")
-        if code.len() > 0 && std.text.eq_ignore_ascii_case(code, spec) {
-            return i
-        }
-        if avail.len() > 0 { avail.push(", ") }
-        if code.len() > 0 { avail.push("$i:$code") } else { avail.push("$i") }
+    for i in 0u64..n {
+        let code = lang_code(t, i)
+        if code.len() > 0 && std.text.eq_ignore_ascii_case(code, spec) { return i }
     }
-    if n_langs == 0 {
-        fail TzfError { message: "unknown language '$spec' (model has no language metadata; pass a numeric index)" }
+    fail TzfError { message: "unknown language '$spec' (available: ${lang_list(t, n)})" }
+}
+
+priv fn all_digits(s: str) -> bool {
+    for c in s.chars() { if c < 48u32 || c > 57u32 { return false } }
+    true
+}
+
+/// "0 en, 1 es, ...": the file's languages, by index and code.
+priv fn lang_list(t: Tzf, n: u64) -> str {
+    let out = ""
+    for i in 0u64..n {
+        if i > 0 { out.push(", ") }
+        let code = lang_code(t, i)
+        if code.len() > 0 { out.push("$i $code") } else { out.push("$i") }
     }
-    fail TzfError { message: "unknown language '$spec' (available: $avail)" }
+    out
 }
 
 /// transcribe with --vad: tinyasr's file pipeline, pieces cut where sentences end (pieces.blood).

@@ -53,15 +53,7 @@ pub fn Rnnt.load_lang(mut t: Tzf, lang_idx: u64) -> Rnnt fails { TzfError } {
     let d = emb.dims[1]
     let vocab = emb.dims[0]
     let context = conv.dims[2]
-    let shared = t.setting("shared", 0).to_u64()
-    let size = t.setting("lang_size", 0).to_u64()
-    let start = shared + lang_idx * size
-    if start + size > vocab {
-        fail TzfError { message: "language index $lang_idx exceeds model vocabulary ($vocab)" }
-    }
-    let ids: Vec<u64> = []
-    for i in 0u64..shared { ids.push(i) }
-    for i in start..(start + size) { ids.push(i) }
+    let ids = lang_ids(t, lang_idx, vocab)?
     let ow = t.take("joiner.output_linear.weight")?
     let dpw = t.take("joiner.decoder_proj.weight")?
     let dq = dpw.codes.clone()
@@ -141,4 +133,91 @@ pub fn Rnnt.greedy(r: Rnnt, enc: [f32], t: u64) -> Vec<u64> {
         }
     }
     toks
+}
+
+/// The output rows language `k` may emit, as tinyasr builds them: the shared block and the first language's block
+/// (English; the first language's own when the file sets first_block_all = 0), then k's own block, without the
+/// pieces holding a letter that only other languages own (lang.K.own).
+priv fn lang_ids(t: Tzf, k: u64, vocab: u64) -> Vec<u64> fails { TzfError } {
+    let n = t.setting("n_langs", 1).to_u64()
+    if k >= n { fail TzfError { message: "language index $k out of range (model has $n)" } }
+    check_lang_rules(t, k)?
+    let shared = t.setting("shared", 0).to_u64()
+    let size = t.setting("lang_size", 0).to_u64()
+    // tinyasr's own limits (n_langs <= 256, blocks < 65536) keep these sums far from overflowing
+    if n > 256 || shared >= 65536 || size >= 65536 || shared + size == 0 || shared + n * size > vocab {
+        fail TzfError { message: "model file: language blocks do not fit the vocabulary ($vocab)" }
+    }
+    let first_all = t.setting("first_block_all", 1) != 0
+    let first = if first_all || k == 0 { shared + size } else { shared }
+    let ids: Vec<u64> = []
+    for i in 0u64..first { ids.push(i) }
+    if k != 0 { for i in (shared + k * size)..(shared + (k + 1) * size) { ids.push(i) } }
+    let mine = chars_of(lang_own(t, k))
+    let theirs: Vec<std.text.Char> = []
+    for j in 0u64..n {
+        if j == k { continue }
+        for c in chars_of(lang_own(t, j)) {
+            if !has_char(mine, c) && !has_char(theirs, c) { theirs.push(c) }
+        }
+    }
+    if theirs.len() == 0 { return ids }
+    let kept: Vec<u64> = []
+    for i in ids {
+        let other = false
+        if i < t.pieces.len() { for c in t.pieces[i].chars() { if has_char(theirs, c) { other = true } } }
+        if !other { kept.push(i) }
+    }
+    kept
+}
+
+/// Fails for the per-language parts of newer model files that this engine does not apply yet, rather than
+/// decoding them slightly differently from tinyasr: lang_dec (TZF4) and language k's text rules (TZF3, TZF6).
+priv fn check_lang_rules(t: Tzf, k: u64) fails { TzfError } {
+    if t.tensors.lookup("lang_dec.weight").is_some() {
+        fail TzfError { message: "this model file has per-language decoder vectors (lang_dec), which tinyasr-blood does not support yet" }
+    }
+    let lang = lang_code(t, k)
+    if t.text.len() == 0 && lang == "km" {
+        fail TzfError { message: "language km uses text rules that tinyasr-blood does not support yet" }
+    }
+    for key in ["full_stop", "quotes", "units", "ends", "trim"] {
+        if t.text.lookup("lang.$k.$key").is_some() {
+            fail TzfError { message: "language $lang uses text rules (lang.$k.$key) that tinyasr-blood does not support yet" }
+        }
+    }
+    if t.setting("lang.$k.syllables", 0) != 0 {
+        fail TzfError { message: "language $lang uses syllable units, which tinyasr-blood does not support yet" }
+    }
+}
+
+priv fn chars_of(s: str) -> Vec<std.text.Char> {
+    let cs: Vec<std.text.Char> = []
+    for c in s.chars() { cs.push(c) }
+    cs
+}
+
+priv fn has_char(v: [std.text.Char], c: std.text.Char) -> bool {
+    for x in v { if x == c { return true } }
+    false
+}
+
+/// Language k's code: the file's lang.K text (TZF3 on), else as tinyasr reads TZF1/TZF2 files (lang.K = index into
+/// the version 2 codes, older files by their language count); "" when unknown.
+pub fn lang_code(t: Tzf, k: u64) -> str {
+    if t.text.len() > 0 { return t.text.lookup("lang.$k") ?? "" }
+    let v2 = ["en", "ru", "uk", "es", "it", "pt", "uz", "fa", "km"]
+    let c = t.setting("lang.$k", -1)
+    if c >= 0 && c.to_u64() < v2.len() { return v2[c.to_u64()].clone() }
+    if t.cfg.lookup("lang.0").is_some() { return "" }
+    let n = t.setting("n_langs", 1)
+    if n == 3 && k < 3 { return ["en", "ru", "uk"][k].clone() }
+    if n == 4 && k < 4 { return ["en", "es", "it", "pt"][k].clone() }
+    ""
+}
+
+/// The letters only language k writes: lang.K.own (TZF3 on); in TZF1/TZF2 files, Ukrainian's ґ.
+priv fn lang_own(t: Tzf, k: u64) -> str {
+    if t.text.len() > 0 { return t.text.lookup("lang.$k.own") ?? "" }
+    if lang_code(t, k) == "uk" { "ґҐ" } else { "" }
 }
