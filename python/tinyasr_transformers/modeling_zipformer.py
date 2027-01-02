@@ -599,7 +599,19 @@ KERNEL_LAYERS = (
 
 # Prebuilt Metal kernels, one build per PyTorch version, until the Hub kernel repo is approved.
 KERNEL_FILES_REPO = "mahimairaja/tinyasr.blood"
+# The Hub commit that holds kernels/: a fixed commit, so a later push to the repo cannot change the code loaded.
+KERNEL_FILES_REVISION = "bcdcf77de15bdc888741d90eda0e949b81a732c6"
 KERNEL_RELEASE = "https://github.com/mahimairaja/tinyasr.blood/releases/download/kernels-v1/"
+# SHA-256 of each release archive (the release's SHA256SUMS): an archive that does not match is not unpacked.
+KERNEL_RELEASE_SHA256 = {
+    "torch210": "c9f3ca6ee09087046b23f68f65467c3a1dd47d16f238a97c6c6550d908f59ea3",
+    "torch211": "1d47c9aa16fffe64cd4ead114d276b47ad1550a4ef4774318c41701fc28def11",
+    "torch212": "b3c3c9ec1b58374bcc3b33aa3728b5726d04923cbbdd186a4822413ce8ceb081",
+    "torch213": "0ce696b6d3273a1d16310ca7ddfc128f7c9eccc6ff3ea5699f4ceba8e4d2194a",
+    "torch214": "1fbcbbc022f4fba432fe2fc608bc1320679d3d42498ca94045bfca862f6796c0",
+    "torch215": "f3d92b7d5cb4fd76faca72269c7722ed413d8a6947c2e2c54e8e17c324bcb9da",
+    "torch216": "a3115f94996ff805d4f9767f11068bfc80bd3e7e69085242d745108c33d0b848",
+}
 _kernels_registered = False
 
 
@@ -629,6 +641,7 @@ def fetch_metal_kernels():
     and maps the model's layers to them. Does nothing when kernels are mapped already (TINYASR_KERNELS)."""
     if _kernels_registered:
         return
+    import hashlib
     import tarfile
     import urllib.request
     from pathlib import Path
@@ -638,7 +651,11 @@ def fetch_metal_kernels():
     try:
         from huggingface_hub import snapshot_download
 
-        root = Path(snapshot_download(KERNEL_FILES_REPO, allow_patterns=[f"kernels/{variant}/*"])) / "kernels"
+        root = Path(
+            snapshot_download(
+                KERNEL_FILES_REPO, revision=KERNEL_FILES_REVISION, allow_patterns=[f"kernels/{variant}/*"]
+            )
+        ) / "kernels"
         if not (root / variant).is_dir():
             raise FileNotFoundError(variant)
     except Exception:
@@ -652,6 +669,12 @@ def fetch_metal_kernels():
                 urllib.request.urlretrieve(f"{KERNEL_RELEASE}tinyasr-zipformer-{variant}.tar.gz", archive)
             except Exception:
                 logger.warning("No prebuilt Metal kernels for PyTorch %s.%s; using plain PyTorch.", major, minor)
+                return
+            want = KERNEL_RELEASE_SHA256.get(f"torch{major}{minor}")
+            got = hashlib.sha256(archive.read_bytes()).hexdigest()
+            if got != want:
+                archive.unlink()
+                logger.warning("The Metal kernel archive for PyTorch %s.%s failed its checksum; using plain PyTorch.", major, minor)
                 return
             with tarfile.open(archive) as tar:
                 tar.extractall(root, filter="data")
