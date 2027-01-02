@@ -17,6 +17,12 @@ pub struct GDec {
     pub ctxn: u64
 }
 
+/// Output rows whose logits fit in the search kernels' threadgroup memory (BLG in kernels.metal); more use the
+/// `_wide` kernels, which keep them in device memory. Greedy keeps up to 4 * BLG rows in threadgroup memory.
+priv fn rows_tg() -> u64 { 1088 }
+
+priv fn kname(base: str, nv: u64) -> str { if nv > rows_tg() { "${base}_wide" } else { base.clone() } }
+
 priv fn u32s(v: [u64]) -> Vec<f32> {
     let o: Vec<f32> = Vec.with_capacity(v.len())
     for x in v { o.push(std.f32.from_bits(x.to_u32())) }
@@ -40,7 +46,7 @@ pub fn GDec.upload(mut d: Dev, r: Rnnt) -> GDec needs { GpuSys } fails { GpuErro
     if r.dp_q.len() != 512 * 512 {
         fail GpuError { message: "this model's joiner decoder projection is not stored as int8 rows (not supported yet)" }
     }
-    if r.d != 512 || r.enc_proj.n_out != 512 || r.dec_proj.n_out != 512 || r.dec_proj.n_in != 512 || r.context > 8 || r.ids.len() > 1088 {
+    if r.d != 512 || r.enc_proj.n_out != 512 || r.dec_proj.n_out != 512 || r.dec_proj.n_in != 512 || r.context > 8 || r.ids.len() == 0 {
         fail GpuError { message: "this model's decoder shape is not supported (need 512-wide decoder and joiner, context <= 8)" }
     }
     GDec {
@@ -98,7 +104,7 @@ pub fn GDec.search_t(g: GDec, mut d: Dev, enc: [f32], frames: [u64], beam: u64) 
     let hscr = d.scratch("dec_scr", np * scr)?
     let hnodes = d.scratch("dec_nodes", np * maxnodes * 4)?
     let hres = d.scratch("dec_res", np * 2)?
-    d.run3("beam_rnnt", [], [at(hep), at(g.jw), at(g.jb), at(g.ids), at(g.emb), at(g.conv), at(g.dw), at(g.db), at(hpc), at(hscr), at(hnodes), at(hres), at(g.js), at(g.dws)],
+    d.run3(kname("beam_rnnt", g.nv), [], [at(hep), at(g.jw), at(g.jb), at(g.ids), at(g.emb), at(g.conv), at(g.dw), at(g.db), at(hpc), at(hscr), at(hnodes), at(hres), at(g.js), at(g.dws)],
         [u(g.nv), u(beam), u(g.ctxn), u(maxnodes), u(scr)], np, 1, 1, 512)?
     d.finish()?
     let rv = d.download(hres, np * 2)?
@@ -144,7 +150,8 @@ pub fn GDec.greedy(g: GDec, mut d: Dev, enc: [f32], frames: [u64]) -> Vec<Vec<u6
     mm(mut d, g.enc_proj, at(he), at(hep), total, 0u32, 0u32)?
     let hpc = d.put_scratch("dec_pc", u32s(pcv))?
     let hout = d.scratch("dec_out", o)?
-    d.run3("greedy_rnnt", [], [at(hep), at(g.jw), at(g.jb), at(g.ids), at(g.emb), at(g.conv), at(g.dw), at(g.db), at(hpc), at(hout), at(g.js), at(g.dws)],
+    if g.nv > 4 * rows_tg() { fail GpuError { message: "greedy search supports at most ${4 * rows_tg()} output rows (this language has ${g.nv})" } }
+    d.run3(kname("greedy_rnnt", g.nv), [], [at(hep), at(g.jw), at(g.jb), at(g.ids), at(g.emb), at(g.conv), at(g.dw), at(g.db), at(hpc), at(hout), at(g.js), at(g.dws)],
         [u(g.nv), u(g.ctxn)], np, 1, 1, 512)?
     d.finish()?
     let ov = d.download(hout, o)?
@@ -173,10 +180,10 @@ pub fn GDec.search1(g: GDec, mut d: Dev, enc: [f32], te: u64, beam: u64) -> Vec<
     let hst = d.scratch("dec_state", 64)?
     let binds = [at(hep), at(g.jw), at(g.jb), at(g.ids), at(g.emb), at(g.conv), at(g.dw), at(g.db), at(hres), at(hscr), at(hnodes), at(hres), at(g.js), at(g.dws), at(hst)]
     let ntg = (g.nv + 63) / 64
-    d.run3("beam1_step", [], binds, [u(g.nv), u(beam), u(g.ctxn), u(maxnodes), u(scr), 0u32, u(te), 0u32], 1, 1, 1, 512)?
+    d.run3(kname("beam1_step", g.nv), [], binds, [u(g.nv), u(beam), u(g.ctxn), u(maxnodes), u(scr), 0u32, u(te), 0u32], 1, 1, 1, 512)?
     for i in 0u64..te {
         d.run3("beam1_logits", [], binds, [u(g.nv), u(beam), u(g.ctxn), u(maxnodes), u(scr), u(i), u(te), 1u32], ntg, 1, 1, 512)?
-        d.run3("beam1_step", [], binds, [u(g.nv), u(beam), u(g.ctxn), u(maxnodes), u(scr), u(i), u(te), 1u32], 1, 1, 1, 512)?
+        d.run3(kname("beam1_step", g.nv), [], binds, [u(g.nv), u(beam), u(g.ctxn), u(maxnodes), u(scr), u(i), u(te), 1u32], 1, 1, 1, 512)?
     }
     d.finish()?
     let rv = d.download(hres, 2)?

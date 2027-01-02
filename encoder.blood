@@ -506,6 +506,10 @@ priv fn conv_of(mut t: Tzf, p: str, dim: u64, kernel: u64) -> ConvMod fails { Tz
 }
 
 pub fn Encoder.load(mut t: Tzf) -> Encoder fails { TzfError } {
+    Encoder.load_lang(mut t, 0)?
+}
+
+pub fn Encoder.load_lang(mut t: Tzf, lang_idx: u64) -> Encoder fails { TzfError } {
     let ns = t.setting("n_stacks", 0).to_u64()
     let pos_dim = t.setting("pos_dim", 0).to_u64()
     if ns == 0 || pos_dim == 0 { fail TzfError { message: "model file: not a Zipformer2 encoder" } }
@@ -567,11 +571,19 @@ pub fn Encoder.load(mut t: Tzf) -> Encoder fails { TzfError } {
     }
     let d0 = stacks[0].dim
     let le = vec_of(mut t, "lang_embed.weight")?
+    if d0 == 0 || le.len() < d0 {
+        fail TzfError { message: "model file: invalid lang_embed.weight" }
+    }
+    let n_langs = le.len() / d0
+    if lang_idx >= n_langs {
+        fail TzfError { message: "language index $lang_idx out of range (lang_embed has $n_langs)" }
+    }
+    let off = lang_idx * d0
     Encoder {
         embed: embed,
         stacks: stacks,
         out_down: softmax_vec(vec_of(mut t, "encoder.downsample_output.bias")?),
-        lang_vec: le[0..d0].to_vec(),
+        lang_vec: le[off..off + d0].to_vec(),
         pos_dim: pos_dim,
     }
 }

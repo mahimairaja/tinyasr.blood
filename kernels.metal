@@ -526,7 +526,13 @@ kernel void dw7x4(const device float *x [[buffer(0)]], const device float *w [[b
 constant uint BJD = 512;   // joiner and decoder dim
 constant uint BMAX = 4;    // most hypotheses
 constant uint BCTX = 8;    // most decoder context
-constant uint BLG = 1088;  // most output rows of a language
+constant uint BLG = 1088;  // most output rows kept in threadgroup memory
+// The logits of more rows (a language's block plus the shared and English blocks: 2080 in en-es-it-pt) do not fit
+// in threadgroup memory: the `_wide` instances of the beam search kernels keep them in device memory instead, and
+// greedy_rnnt_wide (one hypothesis) keeps up to BMAX * BLG of them.
+template <bool W> struct LGsel;
+template <> struct LGsel<false> { static threadgroup float *get(threadgroup float *t, device float *) { return t; } };
+template <> struct LGsel<true> { static device float *get(threadgroup float *, device float *d) { return d; } };
 constant uint NONE = 0xffffffffu;
 struct BeamP { uint nv, beam, ctxn, maxnodes, scr; };
 
@@ -542,7 +548,8 @@ inline float t_tanh(float x) { return 1.0f - 2.0f / (t_exp(2.0f * x) + 1.0f); }
 // `better`: (s, i) comes before (t, j) in the candidate order.
 inline bool better(float s, uint i, float t, uint j) { return s > t || (s == t && i < j); }
 
-kernel void beam_rnnt(const device float *ep [[buffer(0)]], const device char *jw [[buffer(1)]],
+template <bool W>
+kernel void beam_rnnt_k(const device float *ep [[buffer(0)]], const device char *jw [[buffer(1)]],
                       const device float *jb [[buffer(2)]], const device uint *ids [[buffer(3)]],
                       const device float *emb [[buffer(4)]], const device float *conv [[buffer(5)]],
                       const device char *dw [[buffer(6)]], const device float *db [[buffer(7)]],
@@ -553,8 +560,9 @@ kernel void beam_rnnt(const device float *ep [[buffer(0)]], const device char *j
                       uint pi [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
                       uint sg [[simdgroup_index_in_threadgroup]], uint ln [[thread_index_in_simdgroup]])
 {
+    constexpr mem_flags LGF = W ? (mem_flags::mem_threadgroup | mem_flags::mem_device) : mem_flags::mem_threadgroup;
     threadgroup float hrow[BMAX * BJD];
-    threadgroup float lgt[BMAX * BLG];      // logits; the decoder's ybuf before them
+    threadgroup float lgt[W ? BMAX * BJD : BMAX * BLG];      // logits; the decoder's ybuf before them
     threadgroup float hmax[BMAX * 16];
     threadgroup float lse[BMAX];
     threadgroup float hlp[BMAX], nlp[BMAX];
@@ -569,7 +577,7 @@ kernel void beam_rnnt(const device float *ep [[buffer(0)]], const device char *j
     const uint nv = p.nv, beam = p.beam, C = p.ctxn;
     device float *dbuf = scr + ulong(pi) * p.scr;     // [2][BMAX][BJD] decoder outputs
     device float *ex = dbuf + 2 * BMAX * BJD;         // [BMAX][nv] exp(logit - max)
-    threadgroup float *lg = lgt;
+    auto lg = LGsel<W>::get(lgt, ex);
     threadgroup float *ybuf = lgt;
     device uint *nd = nodes + ulong(pi) * p.maxnodes * 4;
 
@@ -579,7 +587,7 @@ kernel void beam_rnnt(const device float *ep [[buffer(0)]], const device char *j
         nhead[0] = NONE; nlen[0] = 0; nlp[0] = 0.0f; nsrc[0] = 0; npend[0] = 1; nhash[0] = 0;
         for (uint k = 0; k < C; k++) nctx[k] = 0;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(LGF);
     uint par = 0; // dbuf half holding the current hypotheses' outputs
     for (uint i = 0; i <= T; i++) {
         // ---- decoder for the new hypotheses (in nh..: n*), into dbuf[par ^ 1] (first pass: dbuf[0])
@@ -639,7 +647,7 @@ kernel void beam_rnnt(const device float *ep [[buffer(0)]], const device char *j
         // ---- joiner hidden of every hypothesis
         const device float *e = ep + ulong(row0 + i) * BJD;
         for (uint q = tid; q < nh * BJD; q += 512) hrow[q] = t_tanh(e[q % BJD] + dcur[q]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(LGF);
         // ---- logits: one simdgroup per output row, all hypotheses; lane ln holds j = 16 ln .. 16 ln + 15
         {
             float hr[BMAX][16];
@@ -667,7 +675,7 @@ kernel void beam_rnnt(const device float *ep [[buffer(0)]], const device char *j
                 }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(LGF);
         // ---- log-sum-exp per hypothesis: max and exps in parallel, their sum in order (as tinyasr sums)
         {
             const uint h = sg / 4, part = sg % 4; // 4 simdgroups a hypothesis
@@ -676,9 +684,9 @@ kernel void beam_rnnt(const device float *ep [[buffer(0)]], const device char *j
             m = simd_max(m);
             if (ln == 0) hmax[h * 4 + part] = m;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(LGF);
         if (tid < nh) lse[tid] = max(max(hmax[tid * 4], hmax[tid * 4 + 1]), max(hmax[tid * 4 + 2], hmax[tid * 4 + 3]));
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(LGF);
         {   // the sum of exp(logit - max), 4 simdgroups a hypothesis
             const uint h = sg / 4, part = sg % 4;
             float s = 0.0f;
@@ -686,9 +694,9 @@ kernel void beam_rnnt(const device float *ep [[buffer(0)]], const device char *j
             s = simd_sum(s);
             if (ln == 0) hmax[h * 4 + part] = s;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(LGF);
         if (tid < nh) lse[tid] = lse[tid] + precise::log((hmax[tid * 4] + hmax[tid * 4 + 1]) + (hmax[tid * 4 + 2] + hmax[tid * 4 + 3]));
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(LGF);
         // ---- the best `beam` candidates: a top 4 per thread, merged across each simdgroup, then the 16 lists
         {
             float bs[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
@@ -714,7 +722,7 @@ kernel void beam_rnnt(const device float *ep [[buffer(0)]], const device char *j
             }
             if (ln == 0) for (uint q = 0; q < 4; q++) { tsc[sg * 4 + q] = bs[q]; tix[sg * 4 + q] = bi[q]; }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(LGF);
         if (tid == 0) {
             float bs[BMAX]; uint bi[BMAX]; uint n = 0;
             for (uint t = 0; t < 16; t++) {
@@ -759,7 +767,7 @@ kernel void beam_rnnt(const device float *ep [[buffer(0)]], const device char *j
             }
             st[1] = m; st[2] = nodes_used;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(LGF);
     }
     if (tid == 0) {
         const uint nh = st[0];
@@ -768,6 +776,8 @@ kernel void beam_rnnt(const device float *ep [[buffer(0)]], const device char *j
         res[2 * pi] = hhead[best]; res[2 * pi + 1] = hlen[best];
     }
 }
+template [[host_name("beam_rnnt")]] kernel void beam_rnnt_k<false>(const device float *ep, const device char *jw, const device float *jb, const device uint *ids, const device float *emb, const device float *conv, const device char *dw, const device float *db, const device uint *pc, device float *scr, device uint *nodes, device uint *res, const device float *js, const device float *dws, constant BeamP &p, uint pi, uint tid, uint sg, uint ln);
+template [[host_name("beam_rnnt_wide")]] kernel void beam_rnnt_k<true>(const device float *ep, const device char *jw, const device float *jb, const device uint *ids, const device float *emb, const device float *conv, const device char *dw, const device float *db, const device uint *pc, device float *scr, device uint *nodes, device uint *res, const device float *js, const device float *dws, constant BeamP &p, uint pi, uint tid, uint sg, uint ln);
 
 
 // ---------------------------------------------------------------------------------------------
@@ -825,7 +835,8 @@ kernel void beam1_logits(const device float *ep [[buffer(0)]], const device char
         }
 }
 
-kernel void beam1_step(const device float *ep [[buffer(0)]], const device char *jw [[buffer(1)]],
+template <bool W>
+kernel void beam1_step_k(const device float *ep [[buffer(0)]], const device char *jw [[buffer(1)]],
                        const device float *jb [[buffer(2)]], const device uint *ids [[buffer(3)]],
                        const device float *emb [[buffer(4)]], const device float *conv [[buffer(5)]],
                        const device char *dw [[buffer(6)]], const device float *db [[buffer(7)]],
@@ -836,7 +847,8 @@ kernel void beam1_step(const device float *ep [[buffer(0)]], const device char *
                        uint tid [[thread_index_in_threadgroup]],
                        uint sg [[simdgroup_index_in_threadgroup]], uint ln [[thread_index_in_simdgroup]])
 {
-    threadgroup float lgt[BMAX * BLG];
+    constexpr mem_flags LGF = W ? (mem_flags::mem_threadgroup | mem_flags::mem_device) : mem_flags::mem_threadgroup;
+    threadgroup float lgt[W ? BMAX * BJD : BMAX * BLG];
     threadgroup float hmax[BMAX * 16];
     threadgroup float lse[BMAX];
     threadgroup float hlp[BMAX], nlp[BMAX];
@@ -849,8 +861,8 @@ kernel void beam1_step(const device float *ep [[buffer(0)]], const device char *
 
     const uint nv = p.nv, beam = p.beam, C = p.ctxn, i = p.i;
     device float *dbuf = scr;
-    const device float *lgd = scr + 2 * BMAX * BJD;
-    threadgroup float *lg = lgt;
+    device float *lgd = scr + 2 * BMAX * BJD;
+    auto lg = LGsel<W>::get(lgt, lgd);
     threadgroup float *ybuf = lgt;
     device uint *nd = nodes;
     const uint first = p.mode == 0;
@@ -868,11 +880,11 @@ kernel void beam1_step(const device float *ep [[buffer(0)]], const device char *
             }
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(LGF);
     if (!first) {
         const uint nh = st[0];
-        for (uint q = tid; q < nh * nv; q += 512) lg[q] = lgd[q];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!W) for (uint q = tid; q < nh * nv; q += 512) lg[q] = lgd[q]; // _wide: read in place
+        threadgroup_barrier(LGF);
         // ---- log-sum-exp per hypothesis: max and exps in parallel, their sum in order (as tinyasr sums)
         {
             const uint h = sg / 4, part = sg % 4; // 4 simdgroups a hypothesis
@@ -881,9 +893,9 @@ kernel void beam1_step(const device float *ep [[buffer(0)]], const device char *
             m = simd_max(m);
             if (ln == 0) hmax[h * 4 + part] = m;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(LGF);
         if (tid < nh) lse[tid] = max(max(hmax[tid * 4], hmax[tid * 4 + 1]), max(hmax[tid * 4 + 2], hmax[tid * 4 + 3]));
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(LGF);
         {   // the sum of exp(logit - max), 4 simdgroups a hypothesis
             const uint h = sg / 4, part = sg % 4;
             float s = 0.0f;
@@ -891,9 +903,9 @@ kernel void beam1_step(const device float *ep [[buffer(0)]], const device char *
             s = simd_sum(s);
             if (ln == 0) hmax[h * 4 + part] = s;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(LGF);
         if (tid < nh) lse[tid] = lse[tid] + precise::log((hmax[tid * 4] + hmax[tid * 4 + 1]) + (hmax[tid * 4 + 2] + hmax[tid * 4 + 3]));
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(LGF);
         // ---- the best `beam` candidates: a top 4 per thread, merged across each simdgroup, then the 16 lists
         {
             float bs[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
@@ -919,7 +931,7 @@ kernel void beam1_step(const device float *ep [[buffer(0)]], const device char *
             }
             if (ln == 0) for (uint q = 0; q < 4; q++) { tsc[sg * 4 + q] = bs[q]; tix[sg * 4 + q] = bi[q]; }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(LGF);
         if (tid == 0) {
             float bs[BMAX]; uint bi[BMAX]; uint n = 0;
             for (uint t = 0; t < 16; t++) {
@@ -964,7 +976,7 @@ kernel void beam1_step(const device float *ep [[buffer(0)]], const device char *
             }
             st[1] = m; st[2] = nodes_used;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(LGF);
     }
     {
         const uint nn = st[1];
@@ -1032,6 +1044,8 @@ kernel void beam1_step(const device float *ep [[buffer(0)]], const device char *
         }
     }
 }
+template [[host_name("beam1_step")]] kernel void beam1_step_k<false>(const device float *ep, const device char *jw, const device float *jb, const device uint *ids, const device float *emb, const device float *conv, const device char *dw, const device float *db, const device uint *pc, device float *scr, device uint *nodes, device uint *res, const device float *js, const device float *dws, device BState *S, constant Beam1P &p, uint tid, uint sg, uint ln);
+template [[host_name("beam1_step_wide")]] kernel void beam1_step_k<true>(const device float *ep, const device char *jw, const device float *jb, const device uint *ids, const device float *emb, const device float *conv, const device char *dw, const device float *db, const device uint *pc, device float *scr, device uint *nodes, device uint *res, const device float *js, const device float *dws, device BState *S, constant Beam1P &p, uint tid, uint sg, uint ln);
 
 // ---------------------------------------------------------------------------------------------
 // Greedy RNN-T (tinyasr's Model::greedy), one threadgroup per piece, 512 threads: up to 3 tokens a frame, the
@@ -1039,7 +1053,8 @@ kernel void beam1_step(const device float *ep [[buffer(0)]], const device char *
 // out[pc[3 pi + 2]]: the count, then (id, frame) pairs.
 struct GreedyP { uint nv, ctxn; };
 
-kernel void greedy_rnnt(const device float *ep [[buffer(0)]], const device char *jw [[buffer(1)]],
+template <bool W>
+kernel void greedy_rnnt_k(const device float *ep [[buffer(0)]], const device char *jw [[buffer(1)]],
                         const device float *jb [[buffer(2)]], const device uint *ids [[buffer(3)]],
                         const device float *emb [[buffer(4)]], const device float *conv [[buffer(5)]],
                         const device char *dw [[buffer(6)]], const device float *db [[buffer(7)]],
@@ -1052,7 +1067,7 @@ kernel void greedy_rnnt(const device float *ep [[buffer(0)]], const device char 
     threadgroup float hrow[BJD];
     threadgroup float ybuf[BJD];
     threadgroup float dp[BJD];
-    threadgroup float lg[BLG];
+    threadgroup float lg[W ? BMAX * BLG : BLG];
     threadgroup uint ctx[BCTX];
     threadgroup float bv[16];
     threadgroup uint bix[16];
@@ -1150,3 +1165,5 @@ kernel void greedy_rnnt(const device float *ep [[buffer(0)]], const device char 
     }
     if (tid == 0) outv[o0] = st[1];
 }
+template [[host_name("greedy_rnnt")]] kernel void greedy_rnnt_k<false>(const device float *ep, const device char *jw, const device float *jb, const device uint *ids, const device float *emb, const device float *conv, const device char *dw, const device float *db, const device uint *pc, device uint *outv, const device float *js, const device float *dws, constant GreedyP &p, uint pi, uint tid, uint sg, uint ln);
+template [[host_name("greedy_rnnt_wide")]] kernel void greedy_rnnt_k<true>(const device float *ep, const device char *jw, const device float *jb, const device uint *ids, const device float *emb, const device float *conv, const device char *dw, const device float *db, const device uint *pc, device uint *outv, const device float *js, const device float *dws, constant GreedyP &p, uint pi, uint tid, uint sg, uint ln);

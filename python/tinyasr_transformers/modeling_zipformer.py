@@ -420,13 +420,19 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
         self.post_init()
 
     def language_ids(self, language: int | str) -> tuple[torch.Tensor, int]:
-        """The token ids a language may emit: the shared block (blank first), then its own block."""
+        """The token ids a language may emit, as tinyasr builds them: the shared block (blank first) and the first
+        language's block (English), then the language's own block. A config with `first_block_all=False` keeps the
+        first language's block for that language only."""
         c = self.config
         li = c.languages.index(language) if isinstance(language, str) else int(language)
-        own = range(
-            c.shared_vocab_size + li * c.language_vocab_size, c.shared_vocab_size + (li + 1) * c.language_vocab_size
-        )
-        return torch.tensor(list(range(c.shared_vocab_size)) + list(own)), li
+        if not 0 <= li < len(c.languages):
+            raise ValueError(f"language {language!r} out of range (the model has {len(c.languages)}: {c.languages})")
+        shared, size = c.shared_vocab_size, c.language_vocab_size
+        first = shared + size if getattr(c, "first_block_all", True) or li == 0 else shared
+        ids = list(range(first))
+        if li != 0:
+            ids += range(shared + li * size, shared + (li + 1) * size)
+        return torch.tensor(ids), li
 
     def encode(self, feats: torch.Tensor, language: int | str = 0) -> torch.Tensor:
         """One piece's fbank frames (t x 80) to encoder frames (t' x 512)."""
