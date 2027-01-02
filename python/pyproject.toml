@@ -34,3 +34,6 @@ testpaths = ["tests"]
 
 [tool.ty.environment]
 python-version = "3.11"
+
+[tool.ruff]
+line-length = 120
