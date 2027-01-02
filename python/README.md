@@ -23,7 +23,13 @@ The goal is to upstream the model into Transformers. Until that lands, install i
 pip install "git+https://github.com/mahimairaja/tinyasr.blood#subdirectory=python"
 ```
 
-For development, from this folder: `pip install -r requirements.txt`.
+For development, from this folder, with [uv](https://docs.astral.sh/uv/) (the versions are pinned in `uv.lock`):
+
+```bash
+uv sync                          # the environment, with ruff, ty and pytest
+uv run pytest                    # a known clip through pipeline() (downloads the weights once)
+uv run ruff check . && uv run ruff format --check . && uv run ty check
+```
 
 ## Get the weights
 
