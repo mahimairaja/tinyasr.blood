@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "TinyASR's Zipformer2 transducer for Hugging Face Transformers: pipeline(), AutoModelForRNNT, AutoProcessor."
 readme = "README.md"
 license = "Apache-2.0"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
   "torch>=2.10",
   "transformers>=5.27",
@@ -19,5 +19,21 @@ dependencies = [
 [project.optional-dependencies]
 kernels = ["kernels>=0.19"]
 
+[dependency-groups]
+dev = [
+  "pytest>=8",
+  "ruff==0.17.8",
+  "ty==1.5.0",
+]
+
 [tool.setuptools]
 packages = ["tinyasr_transformers"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ty.environment]
+python-version = "3.11"
+
+[tool.ruff]
+line-length = 120

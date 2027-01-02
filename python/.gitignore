@@ -7,3 +7,6 @@ __pycache__/
 *.tzf
 *.tzf.gz
 .DS_Store
+build/
+*.egg-info/
+!tests/data/*.wav

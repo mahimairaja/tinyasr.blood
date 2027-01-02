@@ -11,7 +11,7 @@ import sys
 from safetensors.torch import load_file
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from tinyasr_transformers import (  # noqa: E402
+from tinyasr_transformers import (
     ZipformerConfig,
     ZipformerFeatureExtractor,
     ZipformerForRNNT,
@@ -21,9 +21,10 @@ from tinyasr_transformers import (  # noqa: E402
 
 
 def main(src, out):
-    s = json.load(open(os.path.join(src, "tzf_config.json")))["settings"]
+    with open(os.path.join(src, "tzf_config.json")) as f:
+        s = json.load(f)["settings"]
     n = int(s["n_stacks"])
-    per = lambda k: [int(s[f"{k}.{i}"]) for i in range(n)]  # noqa: E731
+    per = lambda k: [int(s[f"{k}.{i}"]) for i in range(n)]
     cfg = ZipformerConfig(
         encoder_dims=per("encoder_dim"),
         num_encoder_layers=per("num_encoder_layers"),

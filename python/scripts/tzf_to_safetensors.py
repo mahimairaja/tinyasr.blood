@@ -8,6 +8,7 @@ and group), so the PyTorch model runs the same weights as the shipped runtime. W
 (tensor names as in the file), OUT_DIR/tzf_config.json (settings and text settings) and OUT_DIR/pieces.json
 (the BPE pieces).
 """
+
 import json
 import os
 import struct
@@ -46,7 +47,7 @@ class Reader:
     def s(self):
         n = self.u16()
         self.need(n)
-        v = self.b[self.p:self.p + n].decode("utf-8", "replace")
+        v = self.b[self.p : self.p + n].decode("utf-8", "replace")
         self.p += n
         return v
 
@@ -114,12 +115,15 @@ def main():
     if len(sys.argv) != 3:
         print(__doc__, file=sys.stderr)
         return 2
-    cfg, text, tensors, pieces = parse(open(sys.argv[1], "rb").read())
+    with open(sys.argv[1], "rb") as f:
+        cfg, text, tensors, pieces = parse(f.read())
     out = sys.argv[2]
     os.makedirs(out, exist_ok=True)
     save_file(tensors, os.path.join(out, "model.safetensors"))
-    json.dump({"settings": cfg, "text": text}, open(os.path.join(out, "tzf_config.json"), "w"), indent=1, ensure_ascii=False)
-    json.dump(pieces, open(os.path.join(out, "pieces.json"), "w"), ensure_ascii=False)
+    with open(os.path.join(out, "tzf_config.json"), "w") as f:
+        json.dump({"settings": cfg, "text": text}, f, indent=1, ensure_ascii=False)
+    with open(os.path.join(out, "pieces.json"), "w") as f:
+        json.dump(pieces, f, ensure_ascii=False)
     print(f"{len(tensors)} tensors, {len(pieces)} pieces, {len(cfg)} settings")
     return 0
 

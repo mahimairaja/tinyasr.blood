@@ -29,10 +29,12 @@ PIPELINE_REGISTRY.register_pipeline(
 )
 
 __all__ = [
+    "KERNEL_LAYERS",
+    "KERNEL_REPO",
+    "ZipformerASRPipeline",
     "ZipformerConfig",
     "ZipformerFeatureExtractor",
     "ZipformerForRNNT",
-    "ZipformerASRPipeline",
     "ZipformerProcessor",
     "ZipformerTokenizer",
 ]

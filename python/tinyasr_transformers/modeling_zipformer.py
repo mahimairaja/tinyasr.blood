@@ -8,11 +8,11 @@ plain PyTorch forward and is tagged for Hub kernels, so `kernelize()` can swap i
 import logging
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.nn.functional as F
 from torch import nn
-
 from transformers import PreTrainedModel
 from transformers.integrations import use_kernel_forward_from_hub
 from transformers.utils import ModelOutput
@@ -324,7 +324,9 @@ class ZipformerEncoderStacks(nn.Module):
         self.dims = config.encoder_dims
         self.encoders = nn.ModuleList(
             [
-                ZipformerLayers(config, s) if config.downsampling_factors[s] == 1 else ZipformerDownsampledStack(config, s)
+                ZipformerLayers(config, s)
+                if config.downsampling_factors[s] == 1
+                else ZipformerDownsampledStack(config, s)
                 for s in range(len(config.encoder_dims))
             ]
         )
@@ -353,7 +355,7 @@ class ZipformerPreTrainedModel(PreTrainedModel):
     config_class = ZipformerConfig
     base_model_prefix = "zipformer"
     main_input_name = "input_features"
-    _no_split_modules = ["ZipformerLayer"]
+    _no_split_modules = ["ZipformerLayer"]  # noqa: RUF012 (Transformers declares it a list)
 
     def _init_weights(self, module):
         pass
@@ -395,7 +397,7 @@ class ZipformerRNNTJoiner(nn.Module):
 class ZipformerRNNTOutput(ModelOutput):
     """Encoder output of one piece of audio."""
 
-    last_hidden_state: torch.FloatTensor | None = None
+    last_hidden_state: torch.Tensor | None = None
 
 
 @dataclass
@@ -417,7 +419,7 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
         self.joiner = ZipformerRNNTJoiner(config)
         self.post_init()
 
-    def language_ids(self, language):
+    def language_ids(self, language: int | str) -> tuple[torch.Tensor, int]:
         """The token ids a language may emit, as tinyasr builds them: the shared block (blank first) and the first
         language's block (English), then the language's own block. A config with `first_block_all=False` keeps the
         first language's block for that language only."""
@@ -432,14 +434,20 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
             ids += range(shared + li * size, shared + (li + 1) * size)
         return torch.tensor(ids), li
 
-    def encode(self, feats, language=0):
+    def encode(self, feats: torch.Tensor, language: int | str = 0) -> torch.Tensor:
         """One piece's fbank frames (t x 80) to encoder frames (t' x 512)."""
         _, li = self.language_ids(language)
         x = self.encoder_embed(feats)
         x = x + self.lang_embed.weight[li]
         return self.encoder(x)
 
-    def forward(self, input_features, attention_mask=None, language=0, **kwargs):
+    def forward(
+        self,
+        input_features: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        language: int | str = 0,
+        **kwargs: Any,
+    ) -> ZipformerRNNTOutput:
         """input_features: batch x t x 80. Returns the encoder output of the first item."""
         feats = input_features[0]
         if attention_mask is not None:
@@ -457,7 +465,11 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
             j = self.joiner
             cache[key] = {
                 "ids": ids.tolist(),
-                "w_out": j.output_linear.weight[ids.to(j.output_linear.weight.device)].detach().float().cpu().contiguous(),
+                "w_out": j.output_linear.weight[ids.to(j.output_linear.weight.device)]
+                .detach()
+                .float()
+                .cpu()
+                .contiguous(),
                 "b_out": j.output_linear.bias[ids.to(j.output_linear.bias.device)].detach().float().cpu(),
                 "emb": self.decoder.embedding.weight.detach().float().cpu(),
                 "conv": self.decoder.conv.weight.detach().float().cpu(),
@@ -479,7 +491,7 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
         return [w["dp"][c] for c in ctxs]
 
     @torch.no_grad()
-    def beam_search(self, enc, language=0, num_beams=4):
+    def beam_search(self, enc: torch.Tensor, language: int | str = 0, num_beams: int = 4) -> list[int]:
         """TinyASR's RNN-T beam search over one piece's encoder frames: one symbol a frame, the best `num_beams`
         candidates kept (ties by candidate order), equal token sequences merged by adding their probabilities."""
         w = self._search_weights(language)
@@ -523,7 +535,7 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
         return list(hyps[best][0])
 
     @torch.no_grad()
-    def greedy_search(self, enc, language=0, max_symbols=3):
+    def greedy_search(self, enc: torch.Tensor, language: int | str = 0, max_symbols: int = 3) -> list[int]:
         ids, _ = self.language_ids(language)
         ids = ids.to(enc.device)
         j = self.joiner
@@ -556,7 +568,14 @@ class ZipformerForRNNT(ZipformerPreTrainedModel):
         self.set_use_kernels(True)
 
     @torch.no_grad()
-    def generate(self, input_features, attention_mask=None, language=0, num_beams=None, **kwargs):
+    def generate(
+        self,
+        input_features: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        language: int | str = 0,
+        num_beams: int | None = None,
+        **kwargs: Any,
+    ) -> ZipformerGenerateOutput:
         """Token ids for each input. Each input is given as its pieces (`input_features`: pieces x t x 80, with
         `attention_mask` marking the frames of each piece, and `piece_counts` saying how many pieces each input has,
         as the processor returns them). Returns a list (one entry per input) of lists of token-id lists (one per
@@ -607,7 +626,19 @@ KERNEL_LAYERS = (
 
 # Prebuilt Metal kernels, one build per PyTorch version, until the Hub kernel repo is approved.
 KERNEL_FILES_REPO = "mahimairaja/tinyasr.blood"
+# The Hub commit that holds kernels/: a fixed commit, so a later push to the repo cannot change the code loaded.
+KERNEL_FILES_REVISION = "bcdcf77de15bdc888741d90eda0e949b81a732c6"
 KERNEL_RELEASE = "https://github.com/mahimairaja/tinyasr.blood/releases/download/kernels-v1/"
+# SHA-256 of each release archive (the release's SHA256SUMS): an archive that does not match is not unpacked.
+KERNEL_RELEASE_SHA256 = {
+    "torch210": "c9f3ca6ee09087046b23f68f65467c3a1dd47d16f238a97c6c6550d908f59ea3",
+    "torch211": "1d47c9aa16fffe64cd4ead114d276b47ad1550a4ef4774318c41701fc28def11",
+    "torch212": "b3c3c9ec1b58374bcc3b33aa3728b5726d04923cbbdd186a4822413ce8ceb081",
+    "torch213": "0ce696b6d3273a1d16310ca7ddfc128f7c9eccc6ff3ea5699f4ceba8e4d2194a",
+    "torch214": "1fbcbbc022f4fba432fe2fc608bc1320679d3d42498ca94045bfca862f6796c0",
+    "torch215": "f3d92b7d5cb4fd76faca72269c7722ed413d8a6947c2e2c54e8e17c324bcb9da",
+    "torch216": "a3115f94996ff805d4f9767f11068bfc80bd3e7e69085242d745108c33d0b848",
+}
 _kernels_registered = False
 
 
@@ -632,11 +663,12 @@ def _register_kernels():
         _register(local)
 
 
-def fetch_metal_kernels():
+def fetch_metal_kernels() -> None:
     """Downloads the prebuilt Metal kernels matching this PyTorch (from the Hugging Face repo, else the GitHub release)
     and maps the model's layers to them. Does nothing when kernels are mapped already (TINYASR_KERNELS)."""
     if _kernels_registered:
         return
+    import hashlib
     import tarfile
     import urllib.request
     from pathlib import Path
@@ -646,10 +678,17 @@ def fetch_metal_kernels():
     try:
         from huggingface_hub import snapshot_download
 
-        root = Path(snapshot_download(KERNEL_FILES_REPO, allow_patterns=[f"kernels/{variant}/*"])) / "kernels"
+        root = (
+            Path(
+                snapshot_download(
+                    KERNEL_FILES_REPO, revision=KERNEL_FILES_REVISION, allow_patterns=[f"kernels/{variant}/*"]
+                )
+            )
+            / "kernels"
+        )
         if not (root / variant).is_dir():
             raise FileNotFoundError(variant)
-    except Exception:
+    except OSError:  # FileNotFoundError, offline, the Hub's HTTP errors
         from huggingface_hub.constants import HF_HOME
 
         root = Path(HF_HOME) / "tinyasr-kernels-v1"
@@ -658,8 +697,16 @@ def fetch_metal_kernels():
             archive = root / f"{variant}.tar.gz"
             try:
                 urllib.request.urlretrieve(f"{KERNEL_RELEASE}tinyasr-zipformer-{variant}.tar.gz", archive)
-            except Exception:
+            except OSError:  # URLError, HTTPError
                 logger.warning("No prebuilt Metal kernels for PyTorch %s.%s; using plain PyTorch.", major, minor)
+                return
+            want = KERNEL_RELEASE_SHA256.get(f"torch{major}{minor}")
+            got = hashlib.sha256(archive.read_bytes()).hexdigest()
+            if got != want:
+                archive.unlink()
+                logger.warning(
+                    "The Metal kernel archive for PyTorch %s.%s failed its checksum; using plain PyTorch.", major, minor
+                )
                 return
             with tarfile.open(archive) as tar:
                 tar.extractall(root, filter="data")
