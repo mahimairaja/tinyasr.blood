@@ -33,7 +33,7 @@ pub struct Rnnt {
     pub conv: Vec<f32>
     pub enc_proj: Linear
     pub dec_proj: Linear
-    /// Output layer, all vocab rows; `ids` are the rows language 0 may emit (blank first).
+    /// Output layer, all vocab rows; `ids` are the rows the selected language may emit (blank first).
     pub out: Linear
     pub ids: Vec<u64>
     /// The output layer's int8 codes and per-row scales (empty if the file stores it otherwise).
@@ -44,6 +44,10 @@ pub struct Rnnt {
 }
 
 pub fn Rnnt.load(mut t: Tzf) -> Rnnt fails { TzfError } {
+    Rnnt.load_lang(mut t, 0)?
+}
+
+pub fn Rnnt.load_lang(mut t: Tzf, lang_idx: u64) -> Rnnt fails { TzfError } {
     let emb = t.take("decoder.embedding.weight")?
     let conv = t.take("decoder.conv.weight")?
     let d = emb.dims[1]
@@ -51,8 +55,13 @@ pub fn Rnnt.load(mut t: Tzf) -> Rnnt fails { TzfError } {
     let context = conv.dims[2]
     let shared = t.setting("shared", 0).to_u64()
     let size = t.setting("lang_size", 0).to_u64()
+    let start = shared + lang_idx * size
+    if start + size > vocab {
+        fail TzfError { message: "language index $lang_idx exceeds model vocabulary ($vocab)" }
+    }
     let ids: Vec<u64> = []
-    for i in 0u64..(shared + size) { ids.push(i) }
+    for i in 0u64..shared { ids.push(i) }
+    for i in start..(start + size) { ids.push(i) }
     let ow = t.take("joiner.output_linear.weight")?
     let dpw = t.take("joiner.decoder_proj.weight")?
     let dq = dpw.codes.clone()

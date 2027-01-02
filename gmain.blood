@@ -296,15 +296,48 @@ priv fn text_f32(t: Tzf, k: str, fallback: f32) -> f32 {
     f.to_f32()
 }
 
+priv fn resolve_lang(t: Tzf, spec: str) -> u64 fails { TzfError } {
+    if spec.len() == 0 { return 0 }
+    let n_cfg = t.setting("n_langs", 0)
+    let n_langs: u64 = if n_cfg > 0 {
+        n_cfg.to_u64()
+    } else {
+        let c: u64 = 0
+        while t.text.lookup("lang.$c").is_some() { c += 1 }
+        c
+    }
+    let idx = std.num.parse_u64(spec) catch { _ => std.u64.MAX }
+    if idx != std.u64.MAX {
+        if n_langs > 0 && idx >= n_langs {
+            fail TzfError { message: "language index $idx out of range (model has $n_langs)" }
+        }
+        return idx
+    }
+    let avail = ""
+    for i in 0u64..n_langs {
+        let code = t.text.lookup("lang.$i").unwrap_or("")
+        if code.len() > 0 && std.text.eq_ignore_ascii_case(code, spec) {
+            return i
+        }
+        if avail.len() > 0 { avail.push(", ") }
+        if code.len() > 0 { avail.push("$i:$code") } else { avail.push("$i") }
+    }
+    if n_langs == 0 {
+        fail TzfError { message: "unknown language '$spec' (model has no language metadata; pass a numeric index)" }
+    }
+    fail TzfError { message: "unknown language '$spec' (available: $avail)" }
+}
+
 /// transcribe with --vad: tinyasr's file pipeline, pieces cut where sentences end (pieces.blood).
-priv fn cmd_transcribe_vad(a: [str], vad_path: str, timing: bool) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, TzfError, GpuError, WavError, VadError } {
+priv fn cmd_transcribe_vad(a: [str], vad_path: str, lang: str, timing: bool) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, TzfError, GpuError, WavError, VadError } {
     let t0 = std.perf.now_ns()
     let tz = Tzf.parse(std.sys.Fs.read(a[1])?, keep_tx)?
     if !has_head(tz) { fail TzfError { message: "this model file has no end-of-turn head (eou_head.*), which --vad needs" } }
+    let lang_idx = resolve_lang(tz, lang)?
     let on = text_f32(tz, "vad_on", 0.5)
     let off = text_f32(tz, "vad_off", 0.35)
-    let m = Encoder.load(mut tz)?
-    let r = Rnnt.load(mut tz)?
+    let m = Encoder.load_lang(mut tz, lang_idx)?
+    let r = Rnnt.load_lang(mut tz, lang_idx)?
     let h = Head.load(mut tz)?
     let pieces = tz.pieces.clone()
     let vad = Vad.load(std.sys.Fs.read(vad_path)?)?
@@ -343,17 +376,26 @@ priv fn cmd_transcribe_vad(a: [str], vad_path: str, timing: bool) -> u8 needs { 
     0
 }
 
-/// transcribe MODEL FILE.wav [--cpu] [--time] [--batch N]: 16 kHz mono 16-bit WAV in, text out, one line per 20 s.
+/// transcribe MODEL FILE.wav [--lang CODE|IDX] [--cpu] [--time] [--batch N]: 16 kHz mono 16-bit WAV in, text out, one line per 20 s.
 priv fn cmd_transcribe(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, TzfError, GpuError, WavError, VadError } {
     let cpu = false
     let timing = false
     let bmax: u64 = 4
     let vadp = ""
+    let lang = ""
     let k: u64 = 3
     while k < a.len() {
         if a[k] == "--cpu" { cpu = true }
         else if a[k] == "--vad" && k + 1 < a.len() {
             vadp = a[k + 1]
+            k += 1
+        }
+        else if a[k] == "--lang" {
+            if k + 1 >= a.len() {
+                std.sys.Stdio.eprintln("--lang needs a language code or index")
+                return 2
+            }
+            lang = a[k + 1]
             k += 1
         }
         else if a[k] == "--time" { timing = true }
@@ -367,11 +409,12 @@ priv fn cmd_transcribe(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, 
         }
         k += 1
     }
-    if vadp.len() > 0 { return cmd_transcribe_vad(a, vadp, timing)? }
+    if vadp.len() > 0 { return cmd_transcribe_vad(a, vadp, lang, timing)? }
     let t0 = std.perf.now_ns()
     let tz = Tzf.parse(std.sys.Fs.read(a[1])?, keep_all)?
-    let m = Encoder.load(mut tz)?
-    let r = Rnnt.load(mut tz)?
+    let lang_idx = resolve_lang(tz, lang)?
+    let m = Encoder.load_lang(mut tz, lang_idx)?
+    let r = Rnnt.load_lang(mut tz, lang_idx)?
     let pieces = tz.pieces.clone()
     let d = open_dev(false)?
     let gd = GDec.upload(mut d, r)?
@@ -486,6 +529,7 @@ priv fn cmd_transcribe(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, 
 /// change of the open text, on stdout (for checks). --zero-clock: every re-decode counts as instant (deterministic).
 priv fn cmd_live(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, TzfError, GpuError, WavError, VadError } {
     let vad_path = ""
+    let lang = ""
     let file = ""
     let events = false
     let zero = false
@@ -494,6 +538,15 @@ priv fn cmd_live(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sy
     let i: u64 = 2
     while i < a.len() {
         if a[i] == "--vad" && i + 1 < a.len() { vad_path = a[i + 1].clone(); i += 2; continue }
+        if a[i] == "--lang" {
+            if i + 1 >= a.len() {
+                std.sys.Stdio.eprintln("--lang needs a language code or index")
+                return 2
+            }
+            lang = a[i + 1].clone()
+            i += 2
+            continue
+        }
         if a[i] == "--events" { events = true } else if a[i] == "--mic" { mic = true } else if a[i] == "--zero-clock" { zero = true } else if a[i] == "--time" { timing = true } else if a[i] != "-" { file = a[i].clone() }
         i += 1
     }
@@ -501,10 +554,11 @@ priv fn cmd_live(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, std.sy
     let t0 = std.perf.now_ns()
     let tz = Tzf.parse(std.sys.Fs.read(a[1])?, keep_tx)?
     if !has_head(tz) { fail TzfError { message: "this model file has no end-of-turn head (eou_head.*), which live needs" } }
+    let lang_idx = resolve_lang(tz, lang)?
     let on = text_f32(tz, "vad_on", 0.5)
     let off = text_f32(tz, "vad_off", 0.35)
-    let m = Encoder.load(mut tz)?
-    let r = Rnnt.load(mut tz)?
+    let m = Encoder.load_lang(mut tz, lang_idx)?
+    let r = Rnnt.load_lang(mut tz, lang_idx)?
     let h = Head.load(mut tz)?
     let pieces = tz.pieces.clone()
     let vad = Vad.load(std.sys.Fs.read(vad_path)?)?
@@ -641,7 +695,7 @@ priv fn run_transcribe(a: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Env, 
 }
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage:\n  tinyasr-blood transcribe MODEL.tzf FILE.wav [--vad silero_vad.onnx] [--time] [--cpu] [--batch N]\n      16 kHz mono 16-bit WAV in, text out; --vad: cut at silences as tinyasr does (else every 20 s)\n      --time: stage timings on stderr; --cpu: encoder on the CPU (slow, for checking); --batch: pieces per GPU pass (4)\n  tinyasr-blood live MODEL.tzf --vad silero_vad.onnx [--mic | FILE.wav] [--time]\n      live text: from the microphone (--mic, Ctrl-C ends), a WAV, or raw 16 kHz mono s16le on stdin\n  tinyasr-blood check MODEL.tzf FEATS.f32 [emu] [REF_ENC.f32]\n  tinyasr-blood check2 MODEL.tzf FEATS.f32\n  tinyasr-blood bench MODEL.tzf PIECES.bin [emu|B]\n  tinyasr-blood fbcheck FILE.wav PIECES.bin")
+    std.sys.Stdio.eprintln("usage:\n  tinyasr-blood transcribe MODEL.tzf FILE.wav [--vad silero_vad.onnx] [--lang CODE|IDX] [--time] [--cpu] [--batch N]\n      16 kHz mono 16-bit WAV in, text out; --vad: cut at silences as tinyasr does (else every 20 s)\n      --lang: language code (e.g. en, ru, uk) or index (0..N-1), default 0\n      --time: stage timings on stderr; --cpu: encoder on the CPU (slow, for checking); --batch: pieces per GPU pass (4)\n  tinyasr-blood live MODEL.tzf --vad silero_vad.onnx [--lang CODE|IDX] [--mic | FILE.wav] [--time]\n      live text: from the microphone (--mic, Ctrl-C ends), a WAV, or raw 16 kHz mono s16le on stdin\n  tinyasr-blood check MODEL.tzf FEATS.f32 [emu] [REF_ENC.f32]\n  tinyasr-blood check2 MODEL.tzf FEATS.f32\n  tinyasr-blood bench MODEL.tzf PIECES.bin [emu|B]\n  tinyasr-blood fbcheck FILE.wav PIECES.bin")
     2
 }
 
